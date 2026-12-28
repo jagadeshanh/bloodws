@@ -4,6 +4,28 @@ Zero-`unsafe`, low-latency, **RFC 6455 compliant WebSocket server & library** wr
 
 ![BloodWS Live Multi-Tab Demo](docs/assets/bloodws-demo.jpg)
 
+## Blood Manifests, Entry Point & Build Commands
+
+- **Root Workspace Manifest**: [`workspace.blood`](workspace.blood) (`members: ["server"]`)
+- **Package Manifest**: [`server/package.blood`](server/package.blood) (`name: "blood_ws"`, `version: "1.0.0"`, `entry: "blood_ws.main"`)
+- **Server Entry Point**: [`server/src/main.blood`](server/src/main.blood) — binds `0.0.0.0:9001` (`SO_REUSEPORT`), runs the non-blocking kqueue/epoll RFC 6455 reactor ([`server/src/server.blood`](server/src/server.blood)), and serves the built-in browser client UI + `/healthz`, `/readyz`, and `/metrics`.
+- **Library Root & Core Modules**: [`server/src/lib.blood`](server/src/lib.blood), [`server/src/handshake.blood`](server/src/handshake.blood), [`server/src/codec.blood`](server/src/codec.blood), [`server/src/pubsub.blood`](server/src/pubsub.blood), [`server/src/protocol.blood`](server/src/protocol.blood), [`server/src/security.blood`](server/src/security.blood)
+- **Working Blood Examples**: [`server/examples/chat_rooms.blood`](server/examples/chat_rooms.blood), [`server/examples/direct_chat.blood`](server/examples/direct_chat.blood), [`server/examples/pubsub_subscriptions.blood`](server/examples/pubsub_subscriptions.blood), [`server/examples/market_ticker.blood`](server/examples/market_ticker.blood)
+
+```bash
+# Type, ownership, and effect check (from repo root)
+blood check
+
+# Run all 26 Blood tests on the VM or native AOT
+blood test --engine vm
+blood test
+
+# Build optimized native release binary & run live server
+cd server
+blood build --release --lto thin
+blood run --release
+```
+
 ## Highlights
 
 - **Pure Blood Server (`server/`)** — Zero `unsafe` blocks, lexical ownership, typed effects (`needs` / `fails`), and `@budget(max_heap_allocs: 0)` hot paths. No Node.js or npm required.
