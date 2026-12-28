@@ -1,0 +1,111 @@
+namespace blood_ws;
+
+fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,16u8])
+}
+
+test "SecureMap PubSub room join, wildcard fanout, and O(k) cleanup" {
+    let hub = PubSubHub.with_key(100u64, 500u64, 16u64, test_sip_key())
+    let _ = hub.join_room("markets.nasdaq.AAPL", Member { conn_id: 1u64, subject: "alice", role: .Member, joined_at_ms: 0u64 })?
+    let _ = hub.join_room("markets.nasdaq.AAPL", Member { conn_id: 2u64, subject: "bob", role: .Member, joined_at_ms: 0u64 })?
+    hub.subscribe(2u64, "markets.nasdaq.*")?
+    hub.subscribe(3u64, "markets.>")?
+
+    let recs = hub.resolve_recipients("markets.nasdaq.AAPL", .Some(1u64))
+    assert recs.len() == 2u64
+    assert recs.contains(2u64)
+    assert recs.contains(3u64)
+
+    // O(k) disconnect cleanup removes conn 2 from room + wildcard sub cleanly.
+    let removed = hub.cleanup_connection(2u64)
+    assert removed == 2u64
+    let _ = hub.cleanup_connection(1u64)
+    assert hub.room_count() == 0u64
+}
+
+test "SecureMap PubSub unsubscribe and 1-to-1 direct messaging lookup" {
+    let hub = PubSubHub.with_key(100u64, 500u64, 16u64, test_sip_key())
+    hub.register_subject(10u64, "alice")?
+    hub.register_subject(20u64, "bob")?
+    assert hub.resolve_direct("bob") == .Some(20u64)
+    assert hub.resolve_direct("charlie").is_none()
+
+    hub.subscribe(10u64, "alerts.*")?
+    assert hub.unsubscribe(10u64, "alerts.*")
+    assert !hub.unsubscribe(10u64, "alerts.*")
+
+    let _ = hub.cleanup_connection(20u64)
+    assert hub.resolve_direct("bob").is_none()
+}
+
+test "Protocol dispatcher handles chat rooms, private 1-to-1 DM, and wildcard Pub/Sub" {
+    let hub = PubSubHub.with_key(100u64, 500u64, 16u64, test_sip_key())
+    let _ = dispatch_command(mut hub, 1u64, "alice", .Identify { name: "alice" }, 100u64)
+    let _ = dispatch_command(mut hub, 2u64, "bob", .Identify { name: "bob" }, 101u64)
+    let _ = dispatch_command(mut hub, 3u64, "charlie", .Identify { name: "charlie" }, 102u64)
+
+    // Chat room join + broadcast
+    let j1 = dispatch_command(mut hub, 1u64, "alice", .Join { room: "room.lobby" }, 103u64)
+    assert j1.recipients.len() == 1u64
+    let j2 = dispatch_command(mut hub, 2u64, "bob", .Join { room: "room.lobby" }, 104u64)
+    assert j2.recipients.len() == 2u64
+
+    // Private 1-to-1 DM delivers ONLY to Bob (conn 2), never Charlie (conn 3)
+    let dm = dispatch_command(mut hub, 1u64, "alice", .DirectMessage { to: "bob", message: "hello bob" }, 105u64)
+    assert dm.recipients.len() == 1u64
+    assert dm.recipients[0u64] == 2u64
+
+    // Wildcard Pub/Sub + unsubscribe
+    let _ = dispatch_command(mut hub, 3u64, "charlie", .Subscribe { pattern: "orders.>" }, 106u64)
+    let pub1 = dispatch_command(mut hub, 1u64, "alice", .Publish { channel: "orders.eu.created", data: "ok" }, 107u64)
+    assert pub1.recipients.len() == 1u64
+    assert pub1.recipients[0u64] == 3u64
+
+    let _ = dispatch_command(mut hub, 3u64, "charlie", .Unsubscribe { pattern: "orders.>" }, 108u64)
+    let pub2 = dispatch_command(mut hub, 1u64, "alice", .Publish { channel: "orders.eu.created", data: "ok" }, 109u64)
+    assert pub2.recipients.len() == 0u64
+}
+
+test "Topic and path hygiene reject empty segments, non-terminal '>', traversal, and CRLF" {
+    assert is_valid_topic("chat.general")
+    assert is_valid_topic("markets.>")
+    assert !is_valid_topic("")
+    assert !is_valid_topic(".lead")
+    assert !is_valid_topic("trail.")
+    assert !is_valid_topic("a..b")
+    assert !is_valid_topic("mid.>.x")
+
+    assert (try validate_handshake_path("/ws?room=alpha")).is_ok()
+    assert (try validate_handshake_path("/ws/../admin")).is_err()
+    assert (try validate_handshake_path("/ws/..")).is_err()
+    assert (try validate_handshake_path("/ws\r\nEvil: 1")).is_err()
+    assert (try validate_handshake_path("/ws\x00")).is_err()
+}
+
+test "VecDeque BoundedTxQueue DropOldest and DisconnectSlowClient" {
+    let cfg = BackpressureConfig {
+        max_queue_frames: 2u64,
+        max_queue_bytes: 1024u64,
+        high_watermark_pct: 75u64,
+        low_watermark_pct: 40u64,
+        drop_policy: .DropOldest,
+    }
+    let q = BoundedTxQueue.new(cfg)
+    assert q.enqueue(SharedPayload.encode_once(.Text, "first", 1u64))
+    assert q.enqueue(SharedPayload.encode_once(.Text, "second", 2u64))
+    assert q.enqueue(SharedPayload.encode_once(.Text, "third", 3u64))
+    assert q.dropped_frames == 1u64
+    assert q.len() == 2u64
+    let .Some(head) = q.pop_next() else { assert false; return }
+    assert head.created_at_ms == 2u64
+
+    let strict = BoundedTxQueue.new(BackpressureConfig {
+        max_queue_frames: 1u64,
+        max_queue_bytes: 1024u64,
+        high_watermark_pct: 75u64,
+        low_watermark_pct: 40u64,
+        drop_policy: .DisconnectSlowClient,
+    })
+    assert strict.enqueue(SharedPayload.encode_once(.Text, "one", 1u64))
+    assert !strict.enqueue(SharedPayload.encode_once(.Text, "two", 2u64))
+}

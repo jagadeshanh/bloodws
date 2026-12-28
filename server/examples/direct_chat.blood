@@ -1,0 +1,25 @@
+namespace blood_ws;
+
+/// Example: 1-to-1 private direct messaging (DM) using SecureMap subject registry.
+pub fn build_direct_chat_app() -> WsApp {
+    let app = WsApp.new("direct-chat")
+    app.add_route(RoutePolicy {
+        path: "/ws/chat",
+        require_auth: true,
+        require_origin: true,
+        max_message_bytes: 32768u64,
+        drop_policy: .DisconnectSlowClient,
+    })
+    app
+}
+
+/// Register two users and resolve a private 1-to-1 message target without broadcasting.
+pub fn run_direct_chat_demo(key: std.crypto.SipKey) -> Option<u64> fails { PubSubError } {
+    let hub = PubSubHub.with_key(256u64, 64u64, 16u64, key)
+    hub.register_subject(101u64, "alice")?
+    hub.register_subject(102u64, "bob")?
+
+    // Alice sends a private DM to Bob; only conn_id 102 receives the encoded frame.
+    let _frame = SharedPayload.encode_once(.Text, "{\"type\":\"dm\",\"from\":\"alice\",\"data\":\"Hey Bob!\"}", 2000u64)
+    hub.resolve_direct("bob")
+}

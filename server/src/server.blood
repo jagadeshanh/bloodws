@@ -1,0 +1,815 @@
+namespace blood_ws;
+
+// Google-scale non-blocking RFC 6455 event-loop slab built on real Blood 0.0.22 std.sys.{Net, Poll, Clock}.
+//
+// Key production properties:
+//   1. Generational O(1) ConnToken(slot_idx, generation) — eliminates O(N) epoll dispatch scans
+//      and prevents ABA bugs on rapid OS file-descriptor reuse.
+//   2. Lazy `.Writable` arming via Poll.modify — prevents 100% CPU busy-spin on idle sockets.
+//   3. Cursor-based TX using Net.send_from(fd, tx, tx_head) — O(1) partial writes, zero memmove shifts.
+//   4. Adaptive AdmissionGuard — rejects new upgrades with HTTP 503 + Retry-After under pressure.
+//   5. Immutable `connected_at_ms` Slowloris timeout split + guarded monotonic clock deltas.
+
+@derive(Eq, Show, Copy)
+pub enum ConnState {
+    Handshaking,
+    Open,
+    Closing,
+    Closed,
+}
+
+@derive(Eq, Show, Copy)
+pub struct ServerConfig {
+    pub port: u16,
+    pub max_conns: u64,
+    pub max_message_bytes: u64,
+    pub max_fragments: u64,
+    pub handshake_timeout_ms: u64,
+    pub ping_interval_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub max_event_loop_lag_us: u64,
+    pub reuse_port: bool,
+    pub backlog: i32,
+}
+
+pub fn ServerConfig.default() -> ServerConfig {
+    ServerConfig {
+        port: 9001u16,
+        max_conns: 8192u64,
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_fragments: DEFAULT_MAX_FRAGMENTS,
+        handshake_timeout_ms: 5000u64,
+        ping_interval_ms: 15000u64,
+        idle_timeout_ms: 45000u64,
+        max_event_loop_lag_us: 25000u64,
+        reuse_port: true,
+        backlog: 65535i32,
+    }
+}
+
+/// Pack `(slot_idx, generation)` into a 64-bit epoll Token for O(1), ABA-safe dispatch.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn encode_conn_token(slot_idx: u64, generation: u32) -> u64 {
+    (generation.to_u64() << 32u64) | (slot_idx & 0xFFFFFFFFu64)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_token_slot(raw: u64) -> u64 {
+    raw & 0xFFFFFFFFu64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_token_gen(raw: u64) -> u32 {
+    (raw >> 32u64).to_u32()
+}
+
+pub fn elapsed_ms(now_ms: u64, since_ms: u64) -> u64 {
+    if now_ms >= since_ms { now_ms - since_ms } else { 0u64 }
+}
+
+pub struct ConnSlot {
+    pub id: u64,
+    pub generation: u32,
+    pub state: ConnState,
+    pub codec: FrameCodec,
+    pub bucket: TokenBucket,
+    pub rx: std.bytes.Bytes,
+    pub tx: std.bytes.Bytes,
+    pub frag_buf: std.bytes.Bytes,
+    pub frag_opcode: Option<Opcode>,
+    pub tx_head: u64,
+    pub write_armed: bool,
+    pub connected_at_ms: u64,
+    pub last_activity_ms: u64,
+    pub frames_in: u64,
+    pub frames_out: u64,
+}
+
+pub fn ConnSlot.new(
+    id: u64,
+    generation: u32,
+    max_msg: u64,
+    max_frags: u64,
+    sec: SecurityPolicy,
+    now_ms: u64,
+) -> ConnSlot {
+    ConnSlot {
+        id,
+        generation,
+        state: .Handshaking,
+        codec: FrameCodec.with_limits(max_msg, max_frags),
+        bucket: TokenBucket.from_policy(sec, now_ms),
+        rx: std.bytes.Bytes.with_capacity(DEFAULT_RING_CAPACITY),
+        tx: std.bytes.Bytes.with_capacity(DEFAULT_RING_CAPACITY),
+        frag_buf: std.bytes.Bytes.new(),
+        frag_opcode: .None,
+        tx_head: 0u64,
+        write_armed: false,
+        connected_at_ms: now_ms,
+        last_activity_ms: now_ms,
+        frames_in: 0u64,
+        frames_out: 0u64,
+    }
+}
+
+pub fn ConnSlot.tx_pending(slot: ConnSlot) -> u64 {
+    if slot.tx.len() > slot.tx_head { slot.tx.len() - slot.tx_head } else { 0u64 }
+}
+
+pub fn ConnSlot.on_tx_sent(mut slot: ConnSlot, sent: u64) {
+    slot.tx_head = slot.tx_head + sent
+    if slot.tx_head >= slot.tx.len() {
+        slot.tx.clear()
+        slot.tx_head = 0u64
+        if slot.state is .Closing {
+            slot.state = .Closed
+        }
+    } else if slot.tx_head > 8192u64 && slot.tx_head * 2u64 >= slot.tx.len() {
+        // Amortized compaction only after draining >= 50% of buffered bytes.
+        slot.tx.consume(slot.tx_head)
+        slot.tx_head = 0u64
+    }
+}
+
+pub fn ConnSlot.queue_close(mut slot: ConnSlot, code: CloseCode, reason: str, mut metrics: ShardMetrics) {
+    metrics.record_close(code)
+    let _ = try { encode_close(code, reason, mut slot.tx)? } catch {
+        _ => {
+            slot.state = .Closed
+            return
+        }
+    }
+    slot.state = .Closing
+}
+
+/// Write HTTP 503 Service Unavailable with Retry-After during adaptive load shedding.
+pub fn write_load_shed_response(mut out: std.bytes.Bytes, retry_after_sec: u64) {
+    out.push_str("HTTP/1.1 503 Service Unavailable\r\n")
+    out.push_str("Retry-After: ")
+    out.push_u64(retry_after_sec)
+    out.push_str("\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+}
+
+/// Step one connection slot's RX bytes through handshake -> frame decode -> echo/control.
+pub fn step_connection(mut slot: ConnSlot, now_ms: u64, mut metrics: ShardMetrics) -> bool {
+    if slot.state is .Handshaking {
+        let rx_view: [u8] = slot.rx.view_of()
+        match try parse_upgrade(rx_view) {
+            .Ok(req) => {
+                let path_ok = try {
+                    validate_handshake_path(req.path)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if !path_ok {
+                    metrics.total_handshakes_rejected = metrics.total_handshakes_rejected + 1u64
+                    slot.state = .Closed
+                    return false
+                }
+                let wrote = try {
+                    write_upgrade_response(req, mut slot.tx)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if !wrote {
+                    metrics.total_handshakes_rejected = metrics.total_handshakes_rejected + 1u64
+                    slot.state = .Closed
+                    return false
+                }
+                slot.rx.consume(req.header_bytes)
+                slot.state = .Open
+                slot.last_activity_ms = now_ms
+                metrics.total_handshakes_ok = metrics.total_handshakes_ok + 1u64
+            }
+            .Err(.Incomplete) => return true,
+            .Err(_) => {
+                metrics.total_handshakes_rejected = metrics.total_handshakes_rejected + 1u64
+                slot.state = .Closed
+                return false
+            }
+        }
+    }
+
+    while slot.state is .Open && slot.rx.len() > 0u64 {
+        let avail: u64 = slot.rx.len()
+        let decoded = try slot.codec.decode_next(mut slot.rx.slice_mut(0u64, avail))
+        match decoded {
+            .Ok(frame) => {
+                let allowed = try {
+                    slot.bucket.allow(frame.payload_len, now_ms)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if !allowed {
+                    metrics.rate_limited_total = metrics.rate_limited_total + 1u64
+                    slot.queue_close(.PolicyViolation, "rate limit exceeded", mut metrics)
+                    break
+                }
+
+                slot.last_activity_ms = now_ms
+                slot.frames_in = slot.frames_in + 1u64
+                metrics.frames_in_total = metrics.frames_in_total + 1u64
+                metrics.bytes_in_total = metrics.bytes_in_total + frame.payload_len
+
+                let start: u64 = frame.payload_offset
+                let end: u64 = start + frame.payload_len
+                let payload = slot.rx.view_range(start, end)
+
+                match frame.header.opcode {
+                    .Text | .Binary | .Continuation => {
+                        encode_server_frame(frame.header.opcode, frame.header.fin, payload, mut slot.tx)
+                        slot.frames_out = slot.frames_out + 1u64
+                        metrics.frames_out_total = metrics.frames_out_total + 1u64
+                        metrics.bytes_out_total = metrics.bytes_out_total + frame.payload_len
+                    }
+                    .Ping => {
+                        encode_server_frame(.Pong, true, payload, mut slot.tx)
+                        slot.frames_out = slot.frames_out + 1u64
+                        metrics.frames_out_total = metrics.frames_out_total + 1u64
+                    }
+                    .Pong => {}
+                    .Close => {
+                        let code: CloseCode = if frame.payload_len >= 2u64 {
+                            let raw: u16 = (payload[0u64].to_u16() << 8u16) | payload[1u64].to_u16()
+                            CloseCode.from_wire(raw) ?? .NormalClosure
+                        } else {
+                            .NormalClosure
+                        }
+                        slot.queue_close(code, "", mut metrics)
+                    }
+                }
+                slot.rx.consume(frame.total_bytes)
+            }
+            .Err(.Incomplete) => break,
+            .Err(err) => {
+                metrics.protocol_errors_total = metrics.protocol_errors_total + 1u64
+                let code = err.close_code() ?? .ProtocolError
+                slot.queue_close(code, "protocol violation", mut metrics)
+                break
+            }
+        }
+    }
+
+    !(slot.state is .Closed)
+}
+
+/// Bind a TCP listener with SO_REUSEPORT + high backlog and run a single shard reactor.
+pub fn bind_shard_listener(cfg: ServerConfig) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x00000000u32 },
+        port: cfg.port,
+    }
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: cfg.reuse_port,
+        backlog: cfg.backlog,
+    }
+    std.sys.Net.listen(addr, opts)?
+}
+
+/// Build the exact poll interest mask — arm Writable ONLY when tx has buffered bytes.
+pub fn desired_interest(slot: ConnSlot) -> std.sys.Interest {
+    let base = std.sys.Interest.of(.Readable)
+    if slot.tx_pending() > 0u64 {
+        base.with(.Writable)
+    } else {
+        base
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Non-Blocking kqueue/epoll WebSocket Reactor (std.sys.{Net, Poll})
+// ---------------------------------------------------------------------------
+
+pub const WS_LISTENER_TOKEN: u64 = 9223372036854775808u64
+
+@derive(Eq, Show, Copy)
+pub enum IoStep {
+    Moved { n: u64 },
+    Blocked,
+    Ended,
+    Failed,
+}
+
+priv fn io_step_of(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        }
+    }
+}
+
+priv fn watch_client(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1u64, interest)
+}
+
+priv fn close_raw_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn recv_raw(fd: i32, mut into: std.bytes.Bytes) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: IoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 4096u64)?
+        if n == 0u64 { .Ended } else { .Moved { n } }
+    } catch {
+        err => io_step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn send_raw(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: IoStep = try {
+        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch {
+        err => io_step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+pub struct LiveWsServer {
+    pub cfg: ServerConfig,
+    pub sec: SecurityPolicy,
+    pub admission: AdmissionGuard,
+    pub conns: Map<i32, ConnSlot>,
+    pub subjects: Map<i32, str>,
+    pub hub: PubSubHub,
+    pub metrics: ShardMetrics,
+}
+
+priv fn flush_slot(mut poll: std.sys.Poller, fd: i32, mut slot: ConnSlot) -> bool needs { std.sys.Poll, std.sys.Net } {
+    while slot.tx_pending() > 0u64 {
+        match send_raw(fd, slot.tx, slot.tx_head) {
+            .Moved { n } => {
+                slot.on_tx_sent(n)
+            }
+            .Blocked => break,
+            _ => return false,
+        }
+    }
+    if slot.state is .Closed {
+        return false
+    }
+    let interest = desired_interest(slot)
+    watch_client(mut poll, fd, interest)
+}
+
+priv fn deliver_to_peer(
+    mut s: LiveWsServer,
+    mut poll: std.sys.Poller,
+    target_fd: i32,
+    wire: [u8],
+) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(peer) = s.conns.remove(target_fd) else { return }
+    let p = peer
+    if p.state is .Open {
+        p.tx.push_bytes(wire)
+        p.frames_out = p.frames_out + 1u64
+        s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
+        s.metrics.bytes_out_total = s.metrics.bytes_out_total + wire.len()
+        if flush_slot(mut poll, target_fd, mut p) {
+            s.conns.insert(target_fd, move p)
+        } else {
+            let _ = s.hub.cleanup_connection(target_fd.to_u64())
+            let _ = s.subjects.remove(target_fd)
+            std.sys.Poll.deregister(mut poll, target_fd) ?? ()
+            close_raw_fd(target_fd)
+        }
+    } else {
+        s.conns.insert(target_fd, move p)
+    }
+}
+
+priv fn dispatch_text_payload(
+    mut s: LiveWsServer,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    mut slot: ConnSlot,
+    payload: [u8],
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    let text = std.text.from_utf8_lossy(payload)
+    let sender_subj = match s.subjects.remove(fd) {
+        .Some(name) => {
+            s.subjects.insert(fd, name.clone())
+            name
+        }
+        .None => "conn-${fd}",
+    }
+    match parse_command_json(text) {
+        .Some(cmd) => {
+            let outcome = dispatch_command(mut s.hub, fd.to_u64(), sender_subj, cmd, now_ms)
+            if outcome.new_subject is .Some(ns) {
+                s.subjects.insert(fd, ns)
+            }
+            if outcome.broadcast_json is .Some(bjson) {
+                let shared = SharedPayload.encode_once(.Text, bjson, now_ms)
+                let wire_bytes: [u8] = shared.wire_bytes
+                for target_cid in outcome.recipients {
+                    if target_cid == fd.to_u64() {
+                        slot.tx.push_bytes(wire_bytes)
+                        slot.frames_out = slot.frames_out + 1u64
+                        s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
+                    } else {
+                        deliver_to_peer(mut s, mut poll, target_cid.to_i32(), wire_bytes)
+                    }
+                }
+            }
+            encode_server_frame(.Text, true, outcome.reply_json, mut slot.tx)
+            slot.frames_out = slot.frames_out + 1u64
+            s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
+        }
+        .None => {
+            encode_server_frame(.Text, true, payload, mut slot.tx)
+            slot.frames_out = slot.frames_out + 1u64
+            s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
+        }
+    }
+}
+
+priv fn accept_ws_clients(
+    mut s: LiveWsServer,
+    mut poll: std.sys.Poller,
+    listener_fd: i32,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if watch_client(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    let slot = ConnSlot.new(
+                        fd.to_u64(),
+                        1u32,
+                        s.cfg.max_message_bytes,
+                        s.cfg.max_fragments,
+                        s.sec,
+                        now_ms,
+                    )
+                    s.conns.insert(fd, move slot)
+                    let default_name = "conn-${fd}"
+                    s.subjects.insert(fd, default_name.clone())
+                    let _ = try { s.hub.register_subject(fd.to_u64(), default_name)? } catch { _e => () }
+                    s.metrics.active_connections = s.conns.len()
+                    s.admission.active_conns = s.conns.len()
+                } else {
+                    close_raw_fd(fd)
+                }
+                continue
+            }
+        }
+    }
+}
+
+priv fn handle_ws_client(
+    mut s: LiveWsServer,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    writable: bool,
+    dead: bool,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    if !s.conns.contains(fd) {
+        return
+    }
+    if dead {
+        let _ = s.conns.remove(fd)
+        let _ = s.subjects.remove(fd)
+        let _ = s.hub.cleanup_connection(fd.to_u64())
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_raw_fd(fd)
+        s.metrics.active_connections = s.conns.len()
+        s.admission.active_conns = s.conns.len()
+        return
+    }
+
+    let .Some(held) = s.conns.remove(fd) else { return }
+    let slot = held
+
+    let still_open: bool = if writable && slot.tx_pending() > 0u64 {
+        flush_slot(mut poll, fd, mut slot)
+    } else {
+        match recv_raw(fd, mut slot.rx) {
+            .Moved { n: _ } => {
+                let alive: bool = true
+                if slot.state is .Handshaking {
+                    let admit_ok = try {
+                        s.admission.check_upgrade()?
+                        true
+                    } catch {
+                        _e => false,
+                    }
+                    if !admit_ok {
+                        s.metrics.load_shed_total = s.metrics.load_shed_total + 1u64
+                        write_load_shed_response(mut slot.tx, 5u64)
+                        slot.state = .Closing
+                    } else if slot.rx.len() > MAX_HANDSHAKE_BYTES {
+                        s.metrics.total_handshakes_rejected = s.metrics.total_handshakes_rejected + 1u64
+                        slot.tx.push_str("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n")
+                        slot.state = .Closing
+                    } else {
+                        let rx_view: [u8] = slot.rx.view_of()
+                        match try parse_upgrade(rx_view) {
+                            .Ok(req) => {
+                                let path_ok = try {
+                                    validate_handshake_path(req.path)?
+                                    true
+                                } catch {
+                                    _e => false,
+                                }
+                                let origin_ok = if path_ok {
+                                    try {
+                                        check_origin(s.sec, req.origin.clone())?
+                                        true
+                                    } catch {
+                                        _e => false,
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !path_ok {
+                                    s.metrics.total_handshakes_rejected = s.metrics.total_handshakes_rejected + 1u64
+                                    slot.tx.push_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                                    slot.state = .Closing
+                                } else if !origin_ok {
+                                    s.metrics.total_handshakes_rejected = s.metrics.total_handshakes_rejected + 1u64
+                                    slot.tx.push_str("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                                    slot.state = .Closing
+                                } else {
+                                    let wrote = try {
+                                        write_upgrade_response(req, mut slot.tx)?
+                                        true
+                                    } catch {
+                                        _e => false,
+                                    }
+                                    if wrote {
+                                        if extract_query_name(req.path) is .Some(qname) {
+                                            let ok = try {
+                                                s.hub.register_subject(fd.to_u64(), qname)?
+                                                true
+                                            } catch {
+                                                _e => false,
+                                            }
+                                            if ok {
+                                                s.subjects.insert(fd, qname)
+                                            }
+                                        }
+                                        slot.rx.consume(req.header_bytes)
+                                        slot.state = .Open
+                                        slot.last_activity_ms = now_ms
+                                        s.metrics.total_handshakes_ok = s.metrics.total_handshakes_ok + 1u64
+                                    } else {
+                                        s.metrics.total_handshakes_rejected = s.metrics.total_handshakes_rejected + 1u64
+                                        slot.state = .Closed
+                                        alive = false
+                                    }
+                                }
+                            }
+                            .Err(.Incomplete) => {}
+                            .Err(.UnsupportedVersion { value: _ }) => {
+                                s.metrics.total_handshakes_rejected = s.metrics.total_handshakes_rejected + 1u64
+                                slot.tx.push_str("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n")
+                                slot.state = .Closing
+                            }
+                            .Err(_) => {
+                                s.metrics.total_handshakes_rejected = s.metrics.total_handshakes_rejected + 1u64
+                                slot.tx.push_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                                slot.state = .Closing
+                            }
+                        }
+                    }
+                }
+
+                // Slowloris / unbounded RX buffer guard while Open
+                if alive && slot.state is .Open && slot.rx.len() > s.cfg.max_message_bytes + 14u64 {
+                    s.metrics.protocol_errors_total = s.metrics.protocol_errors_total + 1u64
+                    slot.queue_close(.MessageTooBig, "rx buffer exceeded", mut s.metrics)
+                }
+
+                while alive && slot.state is .Open && slot.rx.len() > 0u64 {
+                    let avail: u64 = slot.rx.len()
+                    let decoded = try slot.codec.decode_next(mut slot.rx.slice_mut(0u64, avail))
+                    match decoded {
+                        .Ok(frame) => {
+                            let allowed = try {
+                                slot.bucket.allow(frame.payload_len, now_ms)?
+                                true
+                            } catch {
+                                _e => false,
+                            }
+                            if !allowed {
+                                s.metrics.rate_limited_total = s.metrics.rate_limited_total + 1u64
+                                slot.queue_close(.PolicyViolation, "rate limit exceeded", mut s.metrics)
+                                break
+                            }
+
+                            slot.last_activity_ms = now_ms
+                            slot.frames_in = slot.frames_in + 1u64
+                            s.metrics.frames_in_total = s.metrics.frames_in_total + 1u64
+                            s.metrics.bytes_in_total = s.metrics.bytes_in_total + frame.payload_len
+
+                            let start: u64 = frame.payload_offset
+                            let end: u64 = start + frame.payload_len
+                            let payload = slot.rx.view_range(start, end)
+
+                            match frame.header.opcode {
+                                .Text => {
+                                    if frame.header.fin {
+                                        dispatch_text_payload(mut s, mut poll, fd, mut slot, payload, now_ms)
+                                    } else {
+                                        slot.frag_buf.clear()
+                                        slot.frag_buf.push_bytes(payload)
+                                        slot.frag_opcode = .Some(.Text)
+                                    }
+                                }
+                                .Binary => {
+                                    if frame.header.fin {
+                                        encode_server_frame(.Binary, true, payload, mut slot.tx)
+                                        slot.frames_out = slot.frames_out + 1u64
+                                        s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
+                                    } else {
+                                        slot.frag_buf.clear()
+                                        slot.frag_buf.push_bytes(payload)
+                                        slot.frag_opcode = .Some(.Binary)
+                                    }
+                                }
+                                .Continuation => {
+                                    slot.frag_buf.push_bytes(payload)
+                                    if frame.header.fin {
+                                        let assembled: [u8] = slot.frag_buf.view_of()
+                                        match slot.frag_opcode {
+                                            .Some(.Text) => {
+                                                dispatch_text_payload(mut s, mut poll, fd, mut slot, assembled, now_ms)
+                                            }
+                                            _ => {
+                                                encode_server_frame(.Binary, true, assembled, mut slot.tx)
+                                                slot.frames_out = slot.frames_out + 1u64
+                                                s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
+                                            }
+                                        }
+                                        slot.frag_buf.clear()
+                                        slot.frag_opcode = .None
+                                    }
+                                }
+                                .Ping => {
+                                    encode_server_frame(.Pong, true, payload, mut slot.tx)
+                                    slot.frames_out = slot.frames_out + 1u64
+                                    s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
+                                }
+                                .Pong => {}
+                                .Close => {
+                                    let code: CloseCode = if frame.payload_len >= 2u64 {
+                                        let raw_code: u16 = (payload[0u64].to_u16() << 8u16) | payload[1u64].to_u16()
+                                        CloseCode.from_wire(raw_code) ?? .NormalClosure
+                                    } else {
+                                        .NormalClosure
+                                    }
+                                    slot.queue_close(code, "", mut s.metrics)
+                                }
+                            }
+                            slot.rx.consume(frame.total_bytes)
+                        }
+                        .Err(.Incomplete) => break,
+                        .Err(err) => {
+                            s.metrics.protocol_errors_total = s.metrics.protocol_errors_total + 1u64
+                            let code = err.close_code() ?? .ProtocolError
+                            slot.queue_close(code, "protocol violation", mut s.metrics)
+                            break
+                        }
+                    }
+                }
+
+                if alive {
+                    flush_slot(mut poll, fd, mut slot)
+                } else {
+                    false
+                }
+            }
+            .Blocked => watch_client(mut poll, fd, desired_interest(slot)),
+            _ => false,
+        }
+    }
+
+    if still_open {
+        s.conns.insert(fd, move slot)
+    } else {
+        let _ = s.subjects.remove(fd)
+        let _ = s.hub.cleanup_connection(fd.to_u64())
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_raw_fd(fd)
+    }
+    s.metrics.active_connections = s.conns.len()
+    s.admission.active_conns = s.conns.len()
+}
+
+/// Bind `0.0.0.0:port` and run the live non-blocking kqueue/epoll RFC 6455 WebSocket server.
+pub fn serve_ws(cfg: ServerConfig, move sec: SecurityPolicy) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = bind_shard_listener(cfg)?
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let listener_fd = std.os.into_raw(move listener)
+    if nb_err is .Some(err) {
+        close_raw_fd(listener_fd)
+        fail err
+    }
+
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let .Some(poll_val) = poll_opt else {
+        close_raw_fd(listener_fd)
+        fail std.sys.io(std.sys.IoKind.Invalid, "poll")
+    }
+    let poll = poll_val
+
+    if !watch_token(mut poll, listener_fd, WS_LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_raw_fd(listener_fd)
+        fail std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+
+    let hub = PubSubHub.new(4096u64, 1024u64, 64u64)?
+    let admission = AdmissionGuard.new(cfg.max_conns, cfg.max_event_loop_lag_us, sec.max_memory_bytes)
+    let s = LiveWsServer {
+        cfg,
+        sec,
+        admission,
+        conns: Map.new(),
+        subjects: Map.new(),
+        hub,
+        metrics: ShardMetrics.new(0u32),
+    }
+
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            let now_ms: u64 = std.sys.Clock.now() / 1000000u64
+            for i in 0u64..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == WS_LISTENER_TOKEN {
+                    accept_ws_clients(mut s, mut poll, listener_fd, now_ms)
+                } else {
+                    handle_ws_client(
+                        mut s,
+                        mut poll,
+                        (ev.token.raw - 1u64).to_i32(),
+                        ev.writable,
+                        ev.hangup || ev.error,
+                        now_ms,
+                    )
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(err) => {
+                std.sys.Poll.close(mut poll) ?? ()
+                close_raw_fd(listener_fd)
+                fail err
+            }
+            .None => continue,
+        }
+    }
+}

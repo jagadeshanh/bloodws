@@ -1,0 +1,83 @@
+namespace blood_ws;
+
+// Streaming Bjoern Hoehrmann UTF-8 DFA for RFC 6455 section 8.1.
+// Rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), and > U+10FFFF
+// while preserving state across fragmented continuation frames.
+
+pub const UTF8_ACCEPT: u32 = 0u32
+pub const UTF8_REJECT: u32 = 12u32
+
+const UTF8D: [u8; 364] = [
+    // Character class table (0..255)
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    9u8,9u8,9u8,9u8,9u8,9u8,9u8,9u8,9u8,9u8,9u8,9u8,9u8,9u8,9u8,9u8,
+    7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,
+    7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,7u8,
+    8u8,8u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,
+    2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,
+    10u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,4u8,3u8,3u8,
+    11u8,6u8,6u8,6u8,5u8,8u8,8u8,8u8,8u8,8u8,8u8,8u8,8u8,8u8,8u8,8u8,
+    // State transition table (256..363)
+    0u8,12u8,24u8,36u8,60u8,96u8,84u8,12u8,12u8,12u8,48u8,72u8,
+    12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,
+    12u8,0u8,12u8,12u8,12u8,12u8,12u8,0u8,12u8,0u8,12u8,12u8,
+    12u8,24u8,12u8,12u8,12u8,12u8,12u8,24u8,12u8,24u8,12u8,12u8,
+    12u8,12u8,12u8,12u8,12u8,12u8,12u8,24u8,12u8,12u8,12u8,12u8,
+    12u8,24u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,24u8,12u8,12u8,
+    12u8,12u8,12u8,12u8,12u8,12u8,12u8,36u8,12u8,36u8,12u8,12u8,
+    12u8,36u8,12u8,12u8,12u8,12u8,12u8,36u8,12u8,36u8,12u8,12u8,
+    12u8,36u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,
+]
+
+@derive(Eq, Show, Copy)
+pub struct Utf8Dfa {
+    pub state: u32,
+}
+
+pub fn Utf8Dfa.new() -> Utf8Dfa {
+    Utf8Dfa { state: UTF8_ACCEPT }
+}
+
+pub fn Utf8Dfa.reset(mut d: Utf8Dfa) {
+    d.state = UTF8_ACCEPT
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Utf8Dfa.step(mut d: Utf8Dfa, byte: u8) -> u32 {
+    let class_id: u32 = UTF8D[byte.to_u64()].to_u32()
+    d.state = UTF8D[256u64 + (d.state + class_id).to_u64()].to_u32()
+    d.state
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Utf8Dfa.feed(mut d: Utf8Dfa, data: [u8]) -> bool {
+    for i in 0u64..data.len() {
+        if d.step(data[i]) == UTF8_REJECT {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Utf8Dfa.finish(d: Utf8Dfa) -> bool {
+    d.state == UTF8_ACCEPT
+}
+
+/// Complete UTF-8 validation backed by Blood's SIMD stdlib fast path.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_utf8(data: [u8]) -> bool {
+    try {
+        std.bytes.validate_utf8(data)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}

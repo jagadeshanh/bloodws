@@ -1,0 +1,8 @@
+namespace blood_ws;
+
+/// BloodWS v1.0.0 — Zero-unsafe, Google-scale RFC 6455 WebSocket library for Blood.
+pub const VERSION: str = "1.0.0"
+
+pub fn library_banner() -> str {
+    "BloodWS v1.0.0 (RFC 6455 · zero-unsafe · generational O(1) slab · SecureMap PubSub)"
+}

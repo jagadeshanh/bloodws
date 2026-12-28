@@ -1,0 +1,45 @@
+namespace blood_ws;
+
+// Authentication, RBAC authorization, and constant-time static key verification.
+
+@derive(Eq, Show, Copy)
+pub enum Role {
+    Guest,
+    Member,
+    Moderator,
+    Admin,
+}
+
+@derive(Eq, Show)
+pub struct Principal {
+    pub subject: str,
+    pub tenant_id: str,
+    pub role: Role,
+    pub expires_at_ms: u64,
+}
+
+pub fn Principal.can_publish(p: Principal) -> bool {
+    match p.role {
+        .Admin | .Moderator | .Member => true,
+        .Guest => false,
+    }
+}
+
+pub fn Principal.can_admin(p: Principal) -> bool {
+    match p.role {
+        .Admin => true,
+        .Moderator | .Member | .Guest => false,
+    }
+}
+
+pub service AuthProvider {
+    fn verify_token(token: str, now_ms: u64) -> Principal fails { SecurityError }
+}
+
+/// Constant-time API key verifier safe against timing side channels.
+pub fn verify_static_key(provided: str, expected: str) -> bool fails { SecurityError } {
+    if provided.len() == 0u64 || !constant_time_eq(provided, expected) {
+        fail .Unauthorized
+    }
+    true
+}

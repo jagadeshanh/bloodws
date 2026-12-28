@@ -1,0 +1,163 @@
+namespace blood_ws;
+
+// O(1) amortized backpressure queue backed by std.VecDeque<SharedPayload>.
+// Replaces O(N) Vec.remove(0) shifting so slow-consumer eviction and draining stay O(1)
+// even under 10M-connection fan-out.
+
+@derive(Eq, Show, Copy)
+pub enum DropPolicy {
+    DisconnectSlowClient,
+    DropOldest,
+    DropNewest,
+}
+
+@derive(Eq, Show, Copy)
+pub enum WatermarkState {
+    Normal,
+    HighPressure,
+    Overflow,
+}
+
+@derive(Eq, Show, Copy)
+pub struct BackpressureConfig {
+    pub max_queue_frames: u64,
+    pub max_queue_bytes: u64,
+    pub high_watermark_pct: u64,
+    pub low_watermark_pct: u64,
+    pub drop_policy: DropPolicy,
+}
+
+pub fn BackpressureConfig.realtime_default() -> BackpressureConfig {
+    BackpressureConfig {
+        max_queue_frames: 256u64,
+        max_queue_bytes: 262144u64,
+        high_watermark_pct: 75u64,
+        low_watermark_pct: 40u64,
+        drop_policy: .DisconnectSlowClient,
+    }
+}
+
+pub fn BackpressureConfig.market_data() -> BackpressureConfig {
+    BackpressureConfig {
+        max_queue_frames: 64u64,
+        max_queue_bytes: 65536u64,
+        high_watermark_pct: 70u64,
+        low_watermark_pct: 35u64,
+        drop_policy: .DropOldest,
+    }
+}
+
+/// Encode-once broadcast frame shared across subscribers on a shard.
+@derive(Eq, Show)
+pub struct SharedPayload {
+    pub opcode: Opcode,
+    pub wire_bytes: Vec<u8>,
+    pub created_at_ms: u64,
+}
+
+pub fn SharedPayload.encode_once(opcode: Opcode, payload: [u8], now_ms: u64) -> SharedPayload {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 14u64)
+    encode_server_frame(opcode, true, payload, mut out)
+    SharedPayload {
+        opcode,
+        wire_bytes: std.bytes.Bytes.into_vec(move out),
+        created_at_ms: now_ms,
+    }
+}
+
+pub fn SharedPayload.wire_len(p: SharedPayload) -> u64 {
+    p.wire_bytes.len()
+}
+
+pub struct BoundedTxQueue {
+    pub cfg: BackpressureConfig,
+    pub pending_bytes: u64,
+    pub frames: std.VecDeque<SharedPayload>,
+    pub dropped_frames: u64,
+    pub state: WatermarkState,
+}
+
+pub fn BoundedTxQueue.new(cfg: BackpressureConfig) -> BoundedTxQueue {
+    BoundedTxQueue {
+        cfg,
+        pending_bytes: 0u64,
+        frames: std.VecDeque.new<SharedPayload>(),
+        dropped_frames: 0u64,
+        state: .Normal,
+    }
+}
+
+pub fn BoundedTxQueue.len(q: BoundedTxQueue) -> u64 {
+    q.frames.len()
+}
+
+pub fn BoundedTxQueue.update_watermark(mut q: BoundedTxQueue) {
+    let pct: u64 = if q.cfg.max_queue_bytes == 0u64 {
+        100u64
+    } else {
+        (q.pending_bytes * 100u64) / q.cfg.max_queue_bytes
+    }
+    match q.state {
+        .Normal => {
+            if pct >= q.cfg.high_watermark_pct {
+                q.state = .HighPressure
+            }
+        }
+        .HighPressure | .Overflow => {
+            if pct <= q.cfg.low_watermark_pct {
+                q.state = .Normal
+            }
+        }
+    }
+}
+
+/// Returns false when caller should disconnect the slow consumer (Close 1008 PolicyViolation).
+pub fn BoundedTxQueue.enqueue(mut q: BoundedTxQueue, move frame: SharedPayload) -> bool {
+    let needed: u64 = frame.wire_len()
+
+    while q.frames.len() >= q.cfg.max_queue_frames
+        || q.pending_bytes + needed > q.cfg.max_queue_bytes
+    {
+        match q.cfg.drop_policy {
+            .DisconnectSlowClient => {
+                q.state = .Overflow
+                q.dropped_frames = q.dropped_frames + 1u64
+                return false
+            }
+            .DropOldest => {
+                match q.frames.pop_front() {
+                    .Some(evicted) => {
+                        let elen: u64 = evicted.wire_len()
+                        q.pending_bytes = if q.pending_bytes >= elen { q.pending_bytes - elen } else { 0u64 }
+                        q.dropped_frames = q.dropped_frames + 1u64
+                    }
+                    .None => {
+                        q.dropped_frames = q.dropped_frames + 1u64
+                        return true
+                    }
+                }
+            }
+            .DropNewest => {
+                q.dropped_frames = q.dropped_frames + 1u64
+                return true
+            }
+        }
+    }
+
+    q.pending_bytes = q.pending_bytes + needed
+    q.frames.push_back(move frame)
+    q.update_watermark()
+    true
+}
+
+pub fn BoundedTxQueue.pop_next(mut q: BoundedTxQueue) -> Option<SharedPayload> {
+    match q.frames.pop_front() {
+        .Some(next) => {
+            let nlen: u64 = next.wire_len()
+            q.pending_bytes = if q.pending_bytes >= nlen { q.pending_bytes - nlen } else { 0u64 }
+            q.update_watermark()
+            .Some(move next)
+        }
+        .None => .None,
+    }
+}

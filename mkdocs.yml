@@ -1,0 +1,27 @@
+site_name: BloodWS
+site_description: Zero-unsafe, RFC 6455 compliant WebSocket server & library written in Blood
+site_url: https://bloodws.readthedocs.io/
+repo_name: jagadeshanh/bloodws
+repo_url: https://github.com/jagadeshanh/bloodws
+
+theme:
+  name: readthedocs
+  highlightjs: true
+  navigation_depth: 3
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - Quickstart (Server + 2 Browser Tabs): getting-started/quickstart.md
+  - Guides:
+      - Channels & Chat Rooms: guides/chat-rooms.md
+      - 1-to-1 Direct Messaging: guides/direct-messaging.md
+      - Subscriptions & Wildcard Pub/Sub: guides/pubsub.md
+  - Reference:
+      - Wire Protocol: reference/wire-protocol.md
+      - RFC 6455 Compliance Matrix: reference/rfc6455-compliance.md
+      - Security Model (RFC 6455 §10): reference/security.md
+  - Architecture:
+      - 10M-Connection Architecture: architecture/scale-10m.md
+  - Testing & Conformance: testing.md

@@ -1,0 +1,66 @@
+namespace blood_ws;
+
+/// BloodWS v1.0.0 live RFC 6455 WebSocket server entry point (`blood run --release`).
+/// Listens on `0.0.0.0:$PORT` (default `9001`) using non-blocking kqueue/epoll (`std.sys.Poll`).
+/// Configure CSWSH Origin allowlist via `ALLOWED_ORIGINS` (comma-separated).
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let cfg = ServerConfig.default()
+    let port_text = std.sys.Env.var("PORT") ?? "9001"
+    let parsed_port = try {
+        std.num.parse_u64(port_text)?
+    } catch {
+        std.Malformed { .. } => 9001u64,
+        std.Overflow {} => 9001u64,
+    }
+    if parsed_port > 0u64 && parsed_port <= 65535u64 {
+        cfg.port = parsed_port.to_u16()
+    }
+
+    let sec = SecurityPolicy.enterprise_default()
+    match std.sys.Env.var("ALLOWED_ORIGINS") {
+        .Some(raw) => {
+            if raw.len() > 0u64 {
+                for entry in raw.split(",") {
+                    let trimmed = entry.trim()
+                    if trimmed.len() > 0u64 {
+                        sec.allowed_origins.push(trimmed.clone())
+                    }
+                }
+            } else {
+                sec.allow_missing_origin = true
+                sec.allowed_origins.push("http://localhost:8080")
+                sec.allowed_origins.push("http://127.0.0.1:8080")
+                sec.allowed_origins.push("null")
+            }
+        }
+        .None => {
+            // Local development default: allow CLI clients, localhost:8080, and file:// client/index.html.
+            sec.allow_missing_origin = true
+            sec.allowed_origins.push("http://localhost:8080")
+            sec.allowed_origins.push("http://127.0.0.1:8080")
+            sec.allowed_origins.push("null")
+        }
+    }
+
+    let preset = ShardConfig.google_scale_preset(0u32, 64u32, "edge-01")
+    let plan = DrainPlan.build(10000000u64, preset.drain_window_ms)
+
+    let _ = try {
+        std.sys.Stdio.write_out(library_banner())?
+        std.sys.Stdio.write_out("\nListening on ws://0.0.0.0:${cfg.port}/ws (SO_REUSEPORT=${cfg.reuse_port}, shards=${preset.total_shards}, drain=${plan.target_closes_per_sec}/s)\n")?
+        std.sys.Stdio.write_out("Open client/index.html in two browser tabs (or http://localhost:8080) and click Connect.\n")?
+    } catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+
+    let _ = try {
+        serve_ws(cfg, move sec)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood_ws: server stopped")
+            return 1u8
+        }
+    }
+
+    0u8
+}

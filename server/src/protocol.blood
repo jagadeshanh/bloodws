@@ -1,0 +1,466 @@
+namespace blood_ws;
+
+// Application-level WebSocket protocol parser & dispatcher in pure Blood:
+// Channels & Chat Rooms, 1-to-1 Direct Messaging (DM), and Wildcard Pub/Sub.
+// Zero unsafe blocks; builds directly on SecureMap PubSubHub and encode-once SharedPayload.
+
+@derive(Eq, Show)
+pub enum Command {
+    Identify { name: str },
+    Users,
+    Rooms,
+    Join { room: str },
+    Leave { room: str },
+    Chat { room: str, message: str },
+    DirectMessage { to: str, message: str },
+    Subscribe { pattern: str },
+    Unsubscribe { pattern: str },
+    Publish { channel: str, data: str },
+}
+
+pub struct DispatchOutcome {
+    pub recipients: Vec<u64>,
+    pub reply_json: str,
+    pub broadcast_json: Option<str>,
+    pub new_subject: Option<str>,
+}
+
+/// Escape `\` and `"` so arbitrary chat text produces valid JSON string values.
+pub fn escape_json(input: str) -> str {
+    let bytes: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 8u64)
+    for i in 0u64..bytes.len() {
+        let c: u8 = bytes[i]
+        if c == 0x22u8 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x22u8)
+        } else if c == 0x5Cu8 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x5Cu8)
+        } else if c == 0x0Au8 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x6Eu8)
+        } else if c == 0x0Du8 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x72u8)
+        } else if c == 0x09u8 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x74u8)
+        } else if c >= 0x20u8 {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => input.clone() }
+}
+
+/// Extract a field value from a flat JSON object string (handles `"str"`, `{...}`, numbers, bools).
+pub fn extract_json_field(json: str, key: str) -> Option<str> {
+    let jb: [u8] = json
+    let kb: [u8] = key
+    let jlen: u64 = jb.len()
+    let klen: u64 = kb.len()
+    if klen == 0u64 || jlen < klen + 4u64 {
+        return .None
+    }
+
+    let i: u64 = 0u64
+    while i + klen + 2u64 < jlen {
+        if jb[i] == 0x22u8 {
+            let matched: bool = for k in 0u64..klen {
+                if jb[i + 1u64 + k] != kb[k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched && jb[i + 1u64 + klen] == 0x22u8 {
+                let p: u64 = i + 2u64 + klen
+                while p < jlen && (jb[p] == 0x20u8 || jb[p] == 0x09u8) {
+                    p = p + 1u64
+                }
+                if p < jlen && jb[p] == 0x3Au8 {
+                    p = p + 1u64
+                    while p < jlen && (jb[p] == 0x20u8 || jb[p] == 0x09u8) {
+                        p = p + 1u64
+                    }
+                    if p >= jlen {
+                        return .None
+                    }
+                    if jb[p] == 0x22u8 {
+                        // Quoted string value
+                        p = p + 1u64
+                        let out = std.bytes.Bytes.with_capacity(64u64)
+                        while p < jlen {
+                            let c: u8 = jb[p]
+                            if c == 0x5Cu8 && p + 1u64 < jlen {
+                                let nxt: u8 = jb[p + 1u64]
+                                if nxt == 0x6Eu8 { out.push_byte(0x0Au8) }
+                                else if nxt == 0x72u8 { out.push_byte(0x0Du8) }
+                                else if nxt == 0x74u8 { out.push_byte(0x09u8) }
+                                else { out.push_byte(nxt) }
+                                p = p + 2u64
+                            } else if c == 0x22u8 {
+                                let val = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+                                return .Some(val)
+                            } else {
+                                out.push_byte(c)
+                                p = p + 1u64
+                            }
+                        }
+                        return .None
+                    } else if jb[p] == 0x7Bu8 || jb[p] == 0x5Bu8 {
+                        // Nested JSON object or array
+                        let start: u64 = p
+                        let depth: u64 = 0u64
+                        let in_str: bool = false
+                        while p < jlen {
+                            let c: u8 = jb[p]
+                            if in_str {
+                                if c == 0x5Cu8 && p + 1u64 < jlen {
+                                    p = p + 2u64
+                                    continue
+                                } else if c == 0x22u8 {
+                                    in_str = false
+                                }
+                            } else {
+                                if c == 0x22u8 { in_str = true }
+                                else if c == 0x7Bu8 || c == 0x5Bu8 { depth = depth + 1u64 }
+                                else if c == 0x7Du8 || c == 0x5Du8 {
+                                    depth = depth - 1u64
+                                    if depth == 0u64 {
+                                        return .Some(std.text.from_utf8_lossy(jb[start..(p + 1u64)]))
+                                    }
+                                }
+                            }
+                            p = p + 1u64
+                        }
+                        return .None
+                    } else {
+                        // Primitive (number / bool / null)
+                        let start: u64 = p
+                        while p < jlen && jb[p] != 0x2Cu8 && jb[p] != 0x7Du8 && jb[p] != 0x20u8 {
+                            p = p + 1u64
+                        }
+                        return .Some(std.text.from_utf8_lossy(jb[start..p]))
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Parse a client JSON text frame into a typed `Command`.
+pub fn parse_command_json(text: str) -> Option<Command> {
+    let .Some(op) = extract_json_field(text, "op") else {
+        return .None
+    }
+    if op == "identify" || op == "rename" {
+        if extract_json_field(text, "name") is .Some(name) {
+            return .Some(.Identify { name })
+        }
+    } else if op == "users" {
+        return .Some(.Users)
+    } else if op == "rooms" {
+        return .Some(.Rooms)
+    } else if op == "join" {
+        if extract_json_field(text, "room") is .Some(room) {
+            return .Some(.Join { room })
+        }
+    } else if op == "leave" {
+        if extract_json_field(text, "room") is .Some(room) {
+            return .Some(.Leave { room })
+        }
+    } else if op == "chat" {
+        let room = extract_json_field(text, "room") ?? (extract_json_field(text, "channel") ?? "")
+        let msg = extract_json_field(text, "data") ?? (extract_json_field(text, "message") ?? "")
+        if room.len() > 0u64 {
+            return .Some(.Chat { room, message: msg })
+        }
+    } else if op == "dm" {
+        if extract_json_field(text, "to") is .Some(to) {
+            let msg = extract_json_field(text, "data") ?? (extract_json_field(text, "message") ?? "")
+            return .Some(.DirectMessage { to, message: msg })
+        }
+    } else if op == "subscribe" {
+        if extract_json_field(text, "pattern") is .Some(pattern) {
+            return .Some(.Subscribe { pattern })
+        }
+    } else if op == "unsubscribe" {
+        if extract_json_field(text, "pattern") is .Some(pattern) {
+            return .Some(.Unsubscribe { pattern })
+        }
+    } else if op == "publish" {
+        let ch = extract_json_field(text, "channel") ?? (extract_json_field(text, "room") ?? "")
+        let data = extract_json_field(text, "data") ?? (extract_json_field(text, "message") ?? "")
+        if ch.len() > 0u64 {
+            return .Some(.Publish { channel: ch, data })
+        }
+    }
+    .None
+}
+
+/// Extract optional `?name=alice` query parameter from an HTTP upgrade request path.
+pub fn extract_query_name(path: str) -> Option<str> {
+    let pb: [u8] = path
+    let n: u64 = pb.len()
+    let q: u64 = 0u64
+    while q < n && pb[q] != 0x3Fu8 {
+        q = q + 1u64
+    }
+    if q >= n {
+        return .None
+    }
+    let i: u64 = q + 1u64
+    while i + 5u64 <= n {
+        if pb[i] == 0x6Eu8 && pb[i + 1u64] == 0x61u8 && pb[i + 2u64] == 0x6Du8 && pb[i + 3u64] == 0x65u8 && pb[i + 4u64] == 0x3Du8 {
+            let start: u64 = i + 5u64
+            let end: u64 = start
+            while end < n && pb[end] != 0x26u8 {
+                end = end + 1u64
+            }
+            if end > start {
+                return .Some(std.text.from_utf8_lossy(pb[start..end]))
+            }
+        }
+        while i < n && pb[i] != 0x26u8 {
+            i = i + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Dispatch one authenticated client command against `PubSubHub`.
+pub fn dispatch_command(
+    mut hub: PubSubHub,
+    conn_id: u64,
+    sender_subject: str,
+    cmd: Command,
+    now_ms: u64,
+) -> DispatchOutcome {
+    let empty_recs = Vec.new<u64>()
+
+    match cmd {
+        .Identify { name } => {
+            let ok = try {
+                hub.register_subject(conn_id, name)?
+                true
+            } catch {
+                _e => false,
+            }
+            if ok {
+                let safe = escape_json(name)
+                DispatchOutcome {
+                    recipients: move empty_recs,
+                    reply_json: "{\"type\":\"identity\",\"subject\":\"${safe}\",\"id\":${conn_id}}",
+                    broadcast_json: .None,
+                    new_subject: .Some(name.clone()),
+                }
+            } else {
+                DispatchOutcome {
+                    recipients: move empty_recs,
+                    reply_json: "{\"type\":\"error\",\"code\":\"InvalidSubject\"}",
+                    broadcast_json: .None,
+                    new_subject: .None,
+                }
+            }
+        }
+        .Users => {
+            let out = std.bytes.Bytes.with_capacity(256u64)
+            out.push_str("{\"type\":\"users\",\"users\":[")
+            let first: bool = true
+            hub.subjects.for_each { subj, cid =>
+                if !first {
+                    out.push_str(",")
+                }
+                first = false
+                let safe = escape_json(subj)
+                out.push_str("{\"id\":")
+                out.push_u64(cid)
+                out.push_str(",\"subject\":\"")
+                out.push_str(safe)
+                out.push_str("\"}")
+            }
+            out.push_str("]}")
+            let json = try { out.to_str()? } catch { std.Malformed { .. } => "{\"type\":\"users\",\"users\":[]}" }
+            DispatchOutcome {
+                recipients: move empty_recs,
+                reply_json: json,
+                broadcast_json: .None,
+                new_subject: .None,
+            }
+        }
+        .Rooms => {
+            let out = std.bytes.Bytes.with_capacity(256u64)
+            out.push_str("{\"type\":\"rooms\",\"rooms\":[")
+            let first: bool = true
+            hub.rooms.for_each { rname, r =>
+                if !first {
+                    out.push_str(",")
+                }
+                first = false
+                let safe = escape_json(rname)
+                out.push_str("{\"room\":\"")
+                out.push_str(safe)
+                out.push_str("\",\"members\":")
+                out.push_u64(r.member_count())
+                out.push_str("}")
+            }
+            out.push_str("]}")
+            let json = try { out.to_str()? } catch { std.Malformed { .. } => "{\"type\":\"rooms\",\"rooms\":[]}" }
+            DispatchOutcome {
+                recipients: move empty_recs,
+                reply_json: json,
+                broadcast_json: .None,
+                new_subject: .None,
+            }
+        }
+        .Join { room } => {
+            let member = Member {
+                conn_id,
+                subject: sender_subject.clone(),
+                role: .Member,
+                joined_at_ms: now_ms,
+            }
+            let joined_count: Option<u64> = try {
+                let c = hub.join_room(room, move member)?
+                .Some(c)
+            } catch {
+                _e => .None,
+            }
+            let safe_room = escape_json(room)
+            let safe_sender = escape_json(sender_subject)
+            match joined_count {
+                .Some(count) => {
+                    let recs = hub.resolve_recipients(room, .None)
+                    DispatchOutcome {
+                        recipients: move recs,
+                        reply_json: "{\"type\":\"joined\",\"room\":\"${safe_room}\",\"count\":${count}}",
+                        broadcast_json: .Some("{\"type\":\"presence\",\"event\":\"join\",\"room\":\"${safe_room}\",\"subject\":\"${safe_sender}\",\"count\":${count}}"),
+                        new_subject: .None,
+                    }
+                }
+                .None => DispatchOutcome {
+                    recipients: move empty_recs,
+                    reply_json: "{\"type\":\"error\",\"code\":\"JoinFailed\",\"room\":\"${safe_room}\"}",
+                    broadcast_json: .None,
+                    new_subject: .None,
+                },
+            }
+        }
+        .Leave { room } => {
+            let _ = hub.leave_room(room, conn_id)
+            let recs = hub.resolve_recipients(room, .None)
+            let safe_room = escape_json(room)
+            let safe_sender = escape_json(sender_subject)
+            DispatchOutcome {
+                recipients: move recs,
+                reply_json: "{\"type\":\"left\",\"room\":\"${safe_room}\"}",
+                broadcast_json: .Some("{\"type\":\"presence\",\"event\":\"leave\",\"room\":\"${safe_room}\",\"subject\":\"${safe_sender}\"}"),
+                new_subject: .None,
+            }
+        }
+        .Chat { room, message } => {
+            if !is_valid_topic(room) {
+                return DispatchOutcome {
+                    recipients: move empty_recs,
+                    reply_json: "{\"type\":\"error\",\"code\":\"InvalidTopicName\"}",
+                    broadcast_json: .None,
+                    new_subject: .None,
+                }
+            }
+            let recs = hub.resolve_recipients(room, .None)
+            let delivered: u64 = recs.len()
+            let safe_room = escape_json(room)
+            let safe_sender = escape_json(sender_subject)
+            let safe_msg = escape_json(message)
+            DispatchOutcome {
+                recipients: move recs,
+                reply_json: "{\"type\":\"ack\",\"channel\":\"${safe_room}\",\"delivered\":${delivered}}",
+                broadcast_json: .Some("{\"type\":\"message\",\"channel\":\"${safe_room}\",\"from\":\"${safe_sender}\",\"data\":\"${safe_msg}\",\"ts\":${now_ms}}"),
+                new_subject: .None,
+            }
+        }
+        .DirectMessage { to, message } => {
+            let safe_to = escape_json(to)
+            let safe_sender = escape_json(sender_subject)
+            let safe_msg = escape_json(message)
+            match hub.resolve_direct(to) {
+                .Some(target_id) => {
+                    let recs = Vec.new<u64>()
+                    recs.push(target_id)
+                    DispatchOutcome {
+                        recipients: move recs,
+                        reply_json: "{\"type\":\"dm_sent\",\"to\":\"${safe_to}\",\"toId\":${target_id},\"ts\":${now_ms}}",
+                        broadcast_json: .Some("{\"type\":\"dm\",\"from\":\"${safe_sender}\",\"fromId\":${conn_id},\"to\":\"${safe_to}\",\"data\":\"${safe_msg}\",\"ts\":${now_ms}}"),
+                        new_subject: .None,
+                    }
+                }
+                .None => DispatchOutcome {
+                    recipients: move empty_recs,
+                    reply_json: "{\"type\":\"error\",\"code\":\"UserNotFound\",\"to\":\"${safe_to}\"}",
+                    broadcast_json: .None,
+                    new_subject: .None,
+                },
+            }
+        }
+        .Subscribe { pattern } => {
+            let ok = try {
+                hub.subscribe(conn_id, pattern)?
+                true
+            } catch {
+                _e => false,
+            }
+            let safe_pat = escape_json(pattern)
+            if ok {
+                DispatchOutcome {
+                    recipients: move empty_recs,
+                    reply_json: "{\"type\":\"subscribed\",\"pattern\":\"${safe_pat}\"}",
+                    broadcast_json: .None,
+                    new_subject: .None,
+                }
+            } else {
+                DispatchOutcome {
+                    recipients: move empty_recs,
+                    reply_json: "{\"type\":\"error\",\"code\":\"InvalidTopicName\"}",
+                    broadcast_json: .None,
+                    new_subject: .None,
+                }
+            }
+        }
+        .Unsubscribe { pattern } => {
+            let removed = hub.unsubscribe(conn_id, pattern)
+            let flag = if removed { "true" } else { "false" }
+            let safe_pat = escape_json(pattern)
+            DispatchOutcome {
+                recipients: move empty_recs,
+                reply_json: "{\"type\":\"unsubscribed\",\"pattern\":\"${safe_pat}\",\"removed\":${flag}}",
+                broadcast_json: .None,
+                new_subject: .None,
+            }
+        }
+        .Publish { channel, data } => {
+            if !is_valid_topic(channel) {
+                return DispatchOutcome {
+                    recipients: move empty_recs,
+                    reply_json: "{\"type\":\"error\",\"code\":\"InvalidTopicName\"}",
+                    broadcast_json: .None,
+                    new_subject: .None,
+                }
+            }
+            let recs = hub.resolve_recipients(channel, .None)
+            let delivered: u64 = recs.len()
+            let safe_ch = escape_json(channel)
+            let safe_sender = escape_json(sender_subject)
+            let safe_data = escape_json(data)
+            DispatchOutcome {
+                recipients: move recs,
+                reply_json: "{\"type\":\"ack\",\"channel\":\"${safe_ch}\",\"delivered\":${delivered}}",
+                broadcast_json: .Some("{\"type\":\"message\",\"channel\":\"${safe_ch}\",\"from\":\"${safe_sender}\",\"data\":\"${safe_data}\",\"ts\":${now_ms}}"),
+                new_subject: .None,
+            }
+        }
+    }
+}

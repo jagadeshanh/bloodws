@@ -1,0 +1,293 @@
+namespace blood_ws;
+
+// RFC 6455 section 4.2 HTTP/1.1 Opening Handshake parser and 101 response writer.
+// Enforces HTTP/1.1, required Host, canonical 24-byte Base64 Sec-WebSocket-Key,
+// duplicate header rejection, RFC 7230 subprotocol tokens, and bare-LF / NUL rejection.
+
+@derive(Eq, Show)
+pub struct UpgradeRequest {
+    pub path: str,
+    pub host: str,
+    pub origin: Option<str>,
+    pub subprotocol: Option<str>,
+    pub accept_key: [u8; 28],
+    pub deflate_requested: bool,
+    pub header_bytes: u64,
+}
+
+fn eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let ca: u8 = if a[i] >= 0x41u8 && a[i] <= 0x5Au8 { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = if b[i] >= 0x41u8 && b[i] <= 0x5Au8 { b[i] + 32u8 } else { b[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+fn is_b64_char(c: u8) -> bool {
+    (c >= 0x41u8 && c <= 0x5Au8)
+        || (c >= 0x61u8 && c <= 0x7Au8)
+        || (c >= 0x30u8 && c <= 0x39u8)
+        || c == 0x2Bu8
+        || c == 0x2Fu8
+}
+
+/// RFC 6455 section 4.2.1: Sec-WebSocket-Key must be canonical Base64 of 16 random bytes.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_ws_key(val: [u8]) -> bool {
+    if val.len() != 24u64 || val[22u64] != 0x3Du8 || val[23u64] != 0x3Du8 {
+        return false
+    }
+    for i in 0u64..22u64 {
+        if !is_b64_char(val[i]) {
+            return false
+        }
+    }
+    let c21: u8 = val[21u64]
+    c21 == 0x41u8 || c21 == 0x51u8 || c21 == 0x67u8 || c21 == 0x77u8
+}
+
+/// RFC 7230 token guard for subprotocol values echoed in HTTP/1.1 101 responses.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_http_token(val: [u8]) -> bool {
+    if val.len() == 0u64 || val.len() > 64u64 {
+        return false
+    }
+    for i in 0u64..val.len() {
+        let c: u8 = val[i]
+        let ok = (c >= 0x61u8 && c <= 0x7Au8)
+            || (c >= 0x41u8 && c <= 0x5Au8)
+            || (c >= 0x30u8 && c <= 0x39u8)
+            || c == 0x2Du8
+            || c == 0x5Fu8
+            || c == 0x2Eu8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn contains_token_ci(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 || needle.len() > haystack.len() {
+        return false
+    }
+    let limit: u64 = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        if eq_ci(haystack[i..(i + needle.len())], needle) {
+            let left_ok = i == 0u64
+                || haystack[i - 1u64] == 0x2Cu8
+                || haystack[i - 1u64] == 0x20u8
+                || haystack[i - 1u64] == 0x3Bu8
+            let right_idx: u64 = i + needle.len()
+            let right_ok = right_idx == haystack.len()
+                || haystack[right_idx] == 0x2Cu8
+                || haystack[right_idx] == 0x20u8
+                || haystack[right_idx] == 0x3Bu8
+            if left_ok && right_ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn trim_ascii(bytes: [u8]) -> [u8] from { bytes } {
+    let start: u64 = 0u64
+    let end: u64 = bytes.len()
+    while start < end && (bytes[start] == 0x20u8 || bytes[start] == 0x09u8) {
+        start = start + 1u64
+    }
+    while end > start && (bytes[end - 1u64] == 0x20u8 || bytes[end - 1u64] == 0x09u8 || bytes[end - 1u64] == 0x0Du8) {
+        end = end - 1u64
+    }
+    bytes[start..end]
+}
+
+fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let limit: u64 = buf.len() - 3u64
+    for i in 0u64..limit {
+        if buf[i] == 0x0Du8 && buf[i + 1u64] == 0x0Au8 && buf[i + 2u64] == 0x0Du8 && buf[i + 3u64] == 0x0Au8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+pub fn parse_upgrade(buf: [u8]) -> UpgradeRequest fails { WsError } {
+    if buf.len() > MAX_HANDSHAKE_BYTES {
+        fail .HandshakeTooLarge
+    }
+
+    let .Some(header_end) = find_header_end(buf) else {
+        fail .Incomplete
+    }
+
+    let head = buf[0u64..(header_end - 2u64)]
+    let line_start: u64 = 0u64
+    let first_line: bool = true
+
+    let path: str = "/"
+    let host: str = ""
+    let has_host: bool = false
+    let origin: Option<str> = .None
+    let has_upgrade: bool = false
+    let has_conn_upgrade: bool = false
+    let has_version_13: bool = false
+    let has_key: bool = false
+    let key_copy: [u8; 24] = [0u8; 24]
+    let subprotocol: Option<str> = .None
+    let deflate_requested: bool = false
+
+    let i: u64 = 0u64
+    while i + 1u64 < head.len() {
+        if head[i] == 0x0Du8 && head[i + 1u64] == 0x0Au8 {
+            let line = head[line_start..i]
+            line_start = i + 2u64
+            i = i + 2u64
+
+            if line.len() == 0u64 {
+                continue
+            }
+
+            // Reject bare LF or NUL inside any line (request smuggling defense).
+            for k in 0u64..line.len() {
+                if line[k] == 0x0Au8 || line[k] == 0x00u8 {
+                    fail .MalformedRequestLine
+                }
+            }
+
+            if first_line {
+                first_line = false
+                if line.len() < 14u64 || !eq_ci(line[0u64..4u64], b"GET ") {
+                    fail .MalformedRequestLine
+                }
+                let sp2: u64 = 4u64
+                while sp2 < line.len() && line[sp2] != 0x20u8 {
+                    sp2 = sp2 + 1u64
+                }
+                if sp2 == 4u64 || sp2 + 1u64 >= line.len() {
+                    fail .MalformedRequestLine
+                }
+                let version = line[(sp2 + 1u64)..line.len()]
+                if !eq_ci(version, b"HTTP/1.1") {
+                    fail .MalformedRequestLine
+                }
+                path = std.text.from_utf8_lossy(line[4u64..sp2])
+                continue
+            }
+
+            let colon: u64 = 0u64
+            while colon < line.len() && line[colon] != 0x3Au8 {
+                colon = colon + 1u64
+            }
+            if colon == 0u64 || colon >= line.len() {
+                fail .MalformedRequestLine
+            }
+
+            let name = trim_ascii(line[0u64..colon])
+            let val = trim_ascii(line[(colon + 1u64)..line.len()])
+
+            if eq_ci(name, b"host") {
+                if has_host {
+                    fail .DuplicateHeader { name: "host" }
+                }
+                if val.len() == 0u64 {
+                    fail .MissingHostHeader
+                }
+                has_host = true
+                host = std.text.from_utf8_lossy(val)
+            } else if eq_ci(name, b"origin") {
+                origin = .Some(std.text.from_utf8_lossy(val))
+            } else if eq_ci(name, b"upgrade") {
+                has_upgrade = has_upgrade || contains_token_ci(val, b"websocket")
+            } else if eq_ci(name, b"connection") {
+                has_conn_upgrade = has_conn_upgrade || contains_token_ci(val, b"upgrade")
+            } else if eq_ci(name, b"sec-websocket-version") {
+                if has_version_13 {
+                    fail .DuplicateHeader { name: "sec-websocket-version" }
+                }
+                if eq_ci(val, b"13") {
+                    has_version_13 = true
+                } else {
+                    fail .UnsupportedVersion { value: std.text.from_utf8_lossy(val) }
+                }
+            } else if eq_ci(name, b"sec-websocket-key") {
+                if has_key {
+                    fail .DuplicateHeader { name: "sec-websocket-key" }
+                }
+                if !is_valid_ws_key(val) {
+                    fail .InvalidWebSocketKey
+                }
+                for k in 0u64..24u64 {
+                    key_copy[k] = val[k]
+                }
+                has_key = true
+            } else if eq_ci(name, b"sec-websocket-protocol") {
+                let end: u64 = val.len()
+                for k in 0u64..val.len() {
+                    if val[k] == 0x2Cu8 {
+                        end = k
+                        break
+                    }
+                }
+                let candidate = trim_ascii(val[0u64..end])
+                if is_valid_http_token(candidate) {
+                    subprotocol = .Some(std.text.from_utf8_lossy(candidate))
+                }
+            } else if eq_ci(name, b"sec-websocket-extensions") {
+                deflate_requested = deflate_requested || contains_token_ci(val, b"permessage-deflate")
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    if !has_host { fail .MissingHostHeader }
+    if !has_upgrade { fail .MissingUpgradeHeader }
+    if !has_conn_upgrade { fail .MissingConnectionUpgrade }
+    if !has_version_13 { fail .UnsupportedVersion { value: "missing" } }
+    if !has_key { fail .MissingWebSocketKey }
+
+    let accept_key = compute_accept_key(key_copy)?
+
+    UpgradeRequest {
+        path,
+        host,
+        origin,
+        subprotocol,
+        accept_key,
+        deflate_requested,
+        header_bytes: header_end,
+    }
+}
+
+/// Append a complete HTTP/1.1 101 Switching Protocols response into a reusable Bytes buffer.
+pub fn write_upgrade_response(req: UpgradeRequest, mut out: std.bytes.Bytes) fails { WsError } {
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Accept: ")
+    out.push_bytes(req.accept_key)
+    out.push_str("\r\n")
+
+    if req.subprotocol is .Some(proto) {
+        let pbytes: [u8] = proto
+        if !is_valid_http_token(pbytes) {
+            fail .InvalidSubprotocol
+        }
+        out.push_str("Sec-WebSocket-Protocol: ")
+        out.push_bytes(pbytes)
+        out.push_str("\r\n")
+    }
+
+    out.push_str("\r\n")
+}

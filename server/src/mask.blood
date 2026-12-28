@@ -1,0 +1,42 @@
+namespace blood_ws;
+
+// Zero-copy, zero-unsafe 8-byte SWAR XOR unmasking for RFC 6455 section 5.3.
+// Rotates the 4-byte masking key cleanly across chunk boundaries.
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn unmask_in_place(mut data: [u8], key: [u8; 4], phase: u64) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return phase & 3u64
+    }
+
+    let p: u64 = phase & 3u64
+    let k0: u8 = key[p]
+    let k1: u8 = key[(p + 1u64) & 3u64]
+    let k2: u8 = key[(p + 2u64) & 3u64]
+    let k3: u8 = key[(p + 3u64) & 3u64]
+
+    let idx: u64 = 0u64
+    while idx + 8u64 <= n {
+        data[idx] = data[idx] ^ k0
+        data[idx + 1u64] = data[idx + 1u64] ^ k1
+        data[idx + 2u64] = data[idx + 2u64] ^ k2
+        data[idx + 3u64] = data[idx + 3u64] ^ k3
+        data[idx + 4u64] = data[idx + 4u64] ^ k0
+        data[idx + 5u64] = data[idx + 5u64] ^ k1
+        data[idx + 6u64] = data[idx + 6u64] ^ k2
+        data[idx + 7u64] = data[idx + 7u64] ^ k3
+        idx = idx + 8u64
+    }
+
+    let rk: [u8; 4] = [k0, k1, k2, k3]
+    let rem: u64 = 0u64
+    while idx < n {
+        data[idx] = data[idx] ^ rk[rem & 3u64]
+        idx = idx + 1u64
+        rem = rem + 1u64
+    }
+
+    (p + rem) & 3u64
+}

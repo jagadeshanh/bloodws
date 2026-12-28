@@ -1,0 +1,20 @@
+# Blood build & cache artifacts
+.blood/
+server/.blood/
+target/
+build/
+dist/
+reports/
+
+# MkDocs build output
+site/
+
+# Environment & secrets
+.env
+.env.*
+
+# Editor & OS files
+.DS_Store
+*.log
+.antigravity/
+.vscode/

@@ -1,0 +1,53 @@
+namespace blood_ws;
+
+// High-level route configuration, readiness/liveness state, and graceful drain controller.
+
+@derive(Eq, Show)
+pub struct RoutePolicy {
+    pub path: str,
+    pub require_auth: bool,
+    pub require_origin: bool,
+    pub max_message_bytes: u64,
+    pub drop_policy: DropPolicy,
+}
+
+@derive(Eq, Show)
+pub struct WsApp {
+    pub name: str,
+    pub version: str,
+    pub routes: Vec<RoutePolicy>,
+    pub ready: bool,
+    pub draining: bool,
+    pub drain_window_ms: u64,
+}
+
+pub fn WsApp.new(name: str) -> WsApp {
+    WsApp {
+        name: name.clone(),
+        version: "1.0.0",
+        routes: Vec.new<RoutePolicy>(),
+        ready: true,
+        draining: false,
+        drain_window_ms: 45000u64,
+    }
+}
+
+pub fn WsApp.add_route(mut app: WsApp, move route: RoutePolicy) {
+    app.routes.push(move route)
+}
+
+/// Immediately flip /readyz to 503 on SIGTERM so edge LBs stop routing new connections
+/// before the jittered Close 1001 drain window starts.
+pub fn WsApp.begin_drain(mut app: WsApp) {
+    app.ready = false
+    app.draining = true
+}
+
+pub fn WsApp.healthz_ok(app: WsApp) -> bool {
+    let _ = app.version
+    true
+}
+
+pub fn WsApp.readyz_ok(app: WsApp) -> bool {
+    app.ready && !app.draining
+}

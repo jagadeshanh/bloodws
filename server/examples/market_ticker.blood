@@ -1,0 +1,14 @@
+namespace blood_ws;
+
+/// Example: High-frequency market data feed using DropOldest backpressure and wildcard channels.
+pub fn build_market_example() -> WsApp {
+    let app = WsApp.new("market-ticker")
+    app.add_route(RoutePolicy {
+        path: "/quotes",
+        require_auth: false,
+        require_origin: true,
+        max_message_bytes: 16384u64,
+        drop_policy: .DropOldest,
+    })
+    app
+}

@@ -1,0 +1,31 @@
+namespace blood_ws;
+
+/// Example: Topic subscriptions and wildcard Pub/Sub (`*` single-segment, `>` multi-segment).
+pub fn build_pubsub_app() -> WsApp {
+    let app = WsApp.new("pubsub-broker")
+    app.add_route(RoutePolicy {
+        path: "/ws/pubsub",
+        require_auth: false,
+        require_origin: true,
+        max_message_bytes: 65536u64,
+        drop_policy: .DropOldest,
+    })
+    app
+}
+
+/// Subscribe clients to exact & wildcard topics, fan out an event, and unsubscribe cleanly.
+pub fn run_pubsub_demo(key: std.crypto.SipKey) -> Vec<u64> fails { PubSubError } {
+    let hub = PubSubHub.with_key(1000u64, 1000u64, 64u64, key)
+
+    // Conn 1 subscribes to single-level wildcard `orders.*`
+    hub.subscribe(1u64, "orders.*")?
+    // Conn 2 subscribes to multi-level wildcard `orders.>`
+    hub.subscribe(2u64, "orders.>")?
+    // Conn 3 subscribes to `orders.created` and later unsubscribes
+    hub.subscribe(3u64, "orders.created")?
+    let _ = hub.unsubscribe(3u64, "orders.created")
+
+    // Encode once, fan out to deduplicated subscribers matching `orders.created` -> [1, 2]
+    let _payload = SharedPayload.encode_once(.Text, "{\"event\":\"orders.created\",\"id\":42}", 3000u64)
+    hub.resolve_recipients("orders.created", .None)
+}

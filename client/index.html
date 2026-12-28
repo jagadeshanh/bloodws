@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BLOODWS — RFC 6455 WebSocket Client</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:ital,wght@0,400;0,500;0,700;1,400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body class="blood-sheet">
+  <!-- Subtle printed ink-on-dark-paper grain overlay (blood-lang.org aesthetic) -->
+  <div class="bs-ink-grain" aria-hidden="true"></div>
+  <div class="bs-hero-glow" aria-hidden="true"></div>
+
+  <div class="shell">
+    <!-- Top Editorial Masthead -->
+    <header class="masthead">
+      <div class="masthead-top">
+        <div class="lockup">
+          <svg class="blood-drop" viewBox="0 0 32 42" width="24" height="32" aria-hidden="true">
+            <path d="M16 1C16 1 2 17.6 2 27.2C2 34.9 8.3 41 16 41C23.7 41 30 34.9 30 27.2C30 17.6 16 1 16 1Z" fill="currentColor" />
+          </svg>
+          <span class="wordmark">BLOODWS</span>
+          <span class="bs-stamp">RFC 6455</span>
+          <span class="status-pill">
+            <span class="dot" id="statusDot"></span>
+            <span id="statusText">offline</span>
+          </span>
+        </div>
+
+        <div class="corner-links">
+          <a href="https://blood-lang.org/" target="_blank" rel="noopener">blood-lang.org ↗</a>
+          <span class="corner-rule" aria-hidden="true"></span>
+          <a href="../docs/index.md">docs ↗</a>
+        </div>
+      </div>
+
+      <p class="hero-lead">
+        a <span class="bs-stamp">ZERO-UNSAFE</span> WebSocket server in Blood with
+        <span class="bs-stamp">CHAT ROOMS</span>,
+        <span class="bs-stamp">1-TO-1 DM</span>, and
+        <span class="bs-stamp">WILDCARD PUB/SUB</span>.
+        <span class="muted">open two tabs to test live over RFC 6455.</span>
+      </p>
+
+      <!-- Connection Command Strip -->
+      <div class="conn-strip">
+        <div class="field">
+          <label for="transportMode">TRANSPORT</label>
+          <select id="transportMode" title="Transport mode">
+            <option value="ws">BloodWS Server (ws://)</option>
+            <option value="local">Local Multi-Tab Demo (BroadcastChannel)</option>
+          </select>
+        </div>
+        <div class="field field-url">
+          <label for="wsUrl">ENDPOINT</label>
+          <input id="wsUrl" type="text" value="ws://127.0.0.1:9001/ws" aria-label="WebSocket URL" />
+        </div>
+        <div class="field field-handle">
+          <label for="handleInput">HANDLE</label>
+          <input id="handleInput" type="text" placeholder="alice" aria-label="Username handle" />
+        </div>
+        <div class="conn-actions">
+          <button id="connectBtn" class="btn primary">CONNECT</button>
+          <button id="disconnectBtn" class="btn" disabled>DISCONNECT</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Editorial Underline Tabs (blood-lang.org style) -->
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="chat" role="tab">01 / CHAT ROOMS</button>
+      <button class="tab" data-tab="dm" role="tab">02 / 1-TO-1 DM</button>
+      <button class="tab" data-tab="pubsub" role="tab">03 / PUB/SUB</button>
+      <button class="tab" data-tab="rfc" role="tab">04 / RFC 6455 &amp; SECURITY</button>
+    </nav>
+
+    <main class="stage">
+      <!-- TAB 1: CHANNELS & CHAT ROOMS -->
+      <section class="panel active" id="tab-chat">
+        <div class="editorial-grid">
+          <aside class="rail">
+            <h2>CHANNELS</h2>
+            <div class="inline-form">
+              <input id="roomInput" type="text" value="room.lobby" placeholder="room.lobby" />
+              <button id="joinRoomBtn" class="btn primary">JOIN</button>
+            </div>
+            <div class="quick-pills">
+              <button class="pill" data-quick-room="room.lobby">#room.lobby</button>
+              <button class="pill" data-quick-room="room.engineering">#room.engineering</button>
+              <button class="pill" data-quick-room="room.random">#room.random</button>
+            </div>
+
+            <div class="rail-section">
+              <h3>JOINED ROOMS</h3>
+              <ul id="joinedRoomsList" class="list"></ul>
+            </div>
+
+            <div class="rail-section">
+              <h3>PRESENCE</h3>
+              <ul id="presenceList" class="list"></ul>
+            </div>
+          </aside>
+
+          <div class="surface-pane">
+            <div class="pane-head">
+              <span class="pane-title">CHANNEL // <strong id="activeRoomLabel">none</strong></span>
+              <button id="leaveRoomBtn" class="btn small" disabled>LEAVE</button>
+            </div>
+            <div id="chatLog" class="feed"></div>
+            <form id="chatForm" class="composer">
+              <span class="prompt-glyph" aria-hidden="true">&gt;</span>
+              <input id="chatMessageInput" type="text" placeholder="open two tabs, join room.lobby, and send a message..." autocomplete="off" />
+              <button type="submit" class="btn primary">SEND</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: 1-TO-1 DIRECT CHAT -->
+      <section class="panel" id="tab-dm">
+        <div class="editorial-grid">
+          <aside class="rail">
+            <h2>ONLINE USERS</h2>
+            <button id="refreshUsersBtn" class="btn small full">REFRESH DIRECTORY</button>
+            <ul id="onlineUsersList" class="list"></ul>
+            <p class="aside-note">
+              connect as <code>alice</code> in tab 1 and <code>bob</code> in tab 2 for private
+              point-to-point messaging. a 3rd tab (<code>charlie</code>) receives nothing.
+            </p>
+          </aside>
+
+          <div class="surface-pane">
+            <div class="pane-head">
+              <label for="dmTargetInput" class="pane-title">DIRECT TO //</label>
+              <input id="dmTargetInput" type="text" placeholder="bob" class="inline-target" />
+            </div>
+            <div id="dmLog" class="feed"></div>
+            <form id="dmForm" class="composer">
+              <span class="prompt-glyph" aria-hidden="true">&gt;</span>
+              <input id="dmMessageInput" type="text" placeholder="write a private 1-to-1 message..." autocomplete="off" />
+              <button type="submit" class="btn primary">SEND DM</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: SUBSCRIPTIONS & PUB/SUB -->
+      <section class="panel" id="tab-pubsub">
+        <div class="editorial-grid">
+          <aside class="rail">
+            <h2>SUBSCRIPTIONS</h2>
+            <div class="inline-form">
+              <input id="subPatternInput" type="text" value="orders.*" placeholder="orders.* or telemetry.>" />
+              <button id="subBtn" class="btn primary">SUB</button>
+            </div>
+            <div class="quick-pills">
+              <button class="pill" data-quick-sub="orders.*">orders.*</button>
+              <button class="pill" data-quick-sub="telemetry.>">telemetry.&gt;</button>
+              <button class="pill" data-quick-sub="market.nasdaq.AAPL">market.nasdaq.AAPL</button>
+            </div>
+
+            <div class="rail-section">
+              <h3>ACTIVE PATTERNS</h3>
+              <ul id="subsList" class="list"></ul>
+            </div>
+
+            <p class="aside-note">
+              <code>*</code> matches one dot-separated segment.<br />
+              <code>&gt;</code> matches one or more trailing segments.
+            </p>
+          </aside>
+
+          <div class="surface-pane">
+            <div class="pub-bar">
+              <input id="pubChannelInput" type="text" value="orders.created" placeholder="channel (e.g. orders.created)" />
+              <input id="pubPayloadInput" type="text" value='{"orderId":"ORD-1001","total":49.99}' placeholder="message or JSON payload" />
+              <button id="pubBtn" class="btn primary">PUBLISH</button>
+            </div>
+            <div id="pubsubLog" class="feed"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: RFC 6455 & SECURITY LAB -->
+      <section class="panel" id="tab-rfc">
+        <div class="rfc-grid">
+          <div class="card">
+            <h2>RFC 6455 §1.3 HANDSHAKE ACCEPT</h2>
+            <p class="aside-note">
+              Computes <code>Base64(SHA-1(key + 258EAFA5-E914-47DA-95CA-C5AB0DC85B11))</code>
+            </p>
+            <div class="inline-form">
+              <input id="rfcKeyInput" type="text" value="dGhlIHNhbXBsZSBub25jZQ==" aria-label="Sec-WebSocket-Key" />
+              <button id="rfcCalcBtn" class="btn primary">COMPUTE</button>
+            </div>
+            <pre id="rfcAcceptOut" class="codebox"></pre>
+          </div>
+
+          <div class="card">
+            <h2>RFC 6455 §5.2–5.3 MASKED FRAME BUILDER</h2>
+            <p class="aside-note">
+              Encodes a client-to-server frame (<code>FIN=1</code>, <code>Opcode=0x1</code>, <code>MASK=1</code>) with 4-byte XOR key.
+            </p>
+            <div class="inline-form">
+              <input id="rfcFrameInput" type="text" value="Hello BloodWS!" aria-label="Frame payload" />
+              <button id="rfcFrameBtn" class="btn primary">ENCODE</button>
+            </div>
+            <pre id="rfcFrameOut" class="codebox"></pre>
+          </div>
+
+          <div class="card span-2">
+            <h2>RFC 6455 &amp; SECURITY ENFORCEMENT MATRIX</h2>
+            <div class="table-wrap">
+              <table class="matrix">
+                <thead>
+                  <tr>
+                    <th>SECTION</th>
+                    <th>CONTROL</th>
+                    <th>BLOODWS ENFORCEMENT</th>
+                    <th>REJECTION</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td>§4.2.1</td><td>Opening Handshake</td><td>HTTP/1.1 GET, single Host, canonical Base64 key, dup-header rejection</td><td><span class="tag">HTTP 400 / 426</span></td></tr>
+                  <tr><td>§5.1</td><td>Client Masking</td><td>Client frames must set MASK=1; 8-byte SWAR XOR unmasking</td><td><span class="tag">CLOSE 1002</span></td></tr>
+                  <tr><td>§5.2</td><td>RSV, Opcodes &amp; Lengths</td><td>Rejects RSV1–3, reserved opcodes, non-minimal 16/64-bit lengths, MSB=1</td><td><span class="tag">CLOSE 1002</span></td></tr>
+                  <tr><td>§5.4</td><td>Fragmentation &amp; DoS</td><td>Streaming reassembly, interleaved Ping/Pong, cumulative byte &amp; count caps</td><td><span class="tag">CLOSE 1002 / 1009</span></td></tr>
+                  <tr><td>§7.4.1</td><td>Close Status Codes</td><td>Validates 1000–1003, 1007–1011, 3000–4999; rejects 1004/1005/1006/1015</td><td><span class="tag">CLOSE 1002</span></td></tr>
+                  <tr><td>§8.1</td><td>UTF-8 Validation</td><td>Streaming Bjoern Hoehrmann DFA rejects overlongs, surrogates, &gt;U+10FFFF</td><td><span class="tag">CLOSE 1007</span></td></tr>
+                  <tr><td>§10.2</td><td>CSWSH Origin Guard</td><td>Strict Origin allowlist + constant-time token comparison</td><td><span class="tag">HTTP 403</span></td></tr>
+                  <tr><td>§10.4</td><td>DoS &amp; Overload</td><td>Fixed-point TokenBucket, bounded TX VecDeque, HTTP 503 load shedding</td><td><span class="tag">CLOSE 1008 / 503</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- LIVE WIRE LOG -->
+      <section class="wire-dock">
+        <div class="wire-head">
+          <h2>LIVE WIRE LOG</h2>
+          <button id="clearWireBtn" class="btn small">CLEAR</button>
+        </div>
+        <div id="wireLog" class="wire-log"></div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <span>blood_ws v1.0.0 · zero-unsafe RFC 6455 WebSocket server</span>
+      <span>MIT License</span>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

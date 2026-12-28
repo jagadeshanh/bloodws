@@ -1,0 +1,218 @@
+namespace blood_ws;
+
+// Enterprise WebSocket security & Google-scale admission load-shedding layer (RFC 6455 section 10).
+// Includes constant-time compare, CSWSH Origin allowlist, path/CRLF hygiene, token-bucket
+// rate limiting, and adaptive load shedding (503 Service Unavailable before healthy traffic degrades).
+
+@derive(Eq, Show)
+pub enum SecurityError {
+    OriginRejected { origin: str },
+    InvalidRequestPath,
+    HeaderInjectionAttempt,
+    TooManyConnsPerIp { cap: u32 },
+    RateLimitFramesExceeded,
+    RateLimitBytesExceeded,
+    HandshakeTimeout,
+    LoadShed { reason: str },
+    Unauthorized,
+    Forbidden,
+}
+
+@derive(Eq, Show)
+pub struct SecurityPolicy {
+    pub allowed_origins: Vec<str>,
+    pub allow_missing_origin: bool,
+    pub max_conns_per_ip: u32,
+    pub max_frames_per_sec: u64,
+    pub burst_frames: u64,
+    pub max_bytes_per_sec: u64,
+    pub burst_bytes: u64,
+    pub handshake_timeout_ms: u64,
+    pub max_fragments_per_message: u64,
+    pub max_message_bytes: u64,
+    pub max_decompressed_ratio: u32,
+    pub max_event_loop_lag_us: u64,
+    pub max_memory_bytes: u64,
+}
+
+pub fn SecurityPolicy.enterprise_default() -> SecurityPolicy {
+    SecurityPolicy {
+        allowed_origins: Vec.new<str>(),
+        allow_missing_origin: false,
+        max_conns_per_ip: 256u32,
+        max_frames_per_sec: 120u64,
+        burst_frames: 240u64,
+        max_bytes_per_sec: 1048576u64,
+        burst_bytes: 2097152u64,
+        handshake_timeout_ms: 5000u64,
+        max_fragments_per_message: 64u64,
+        max_message_bytes: 1048576u64,
+        max_decompressed_ratio: 20u32,
+        max_event_loop_lag_us: 25000u64,
+        max_memory_bytes: 17179869184u64,
+    }
+}
+
+/// Constant-time byte comparison to prevent timing side channels on tokens/API keys.
+@budget(max_heap_allocs: 0)
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    let diff: u8 = if a.len() == b.len() { 0u8 } else { 1u8 }
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+/// Enforce RFC 6455 section 10.2 Cross-Site WebSocket Hijacking (CSWSH) Origin allowlist.
+pub fn check_origin(policy: SecurityPolicy, origin: Option<str>) -> bool fails { SecurityError } {
+    match origin {
+        .None => {
+            if policy.allow_missing_origin {
+                return true
+            }
+            fail .OriginRejected { origin: "missing" }
+        }
+        .Some(value) => {
+            if policy.allowed_origins.len() == 0u64 {
+                fail .OriginRejected { origin: value.clone() }
+            }
+            for allowed in policy.allowed_origins {
+                if allowed == "*" || constant_time_eq(allowed, value) {
+                    return true
+                }
+            }
+            fail .OriginRejected { origin: value.clone() }
+        }
+    }
+}
+
+/// Reject CRLF injection, ASCII control bytes, null bytes, and `..` path traversal.
+@budget(max_heap_allocs: 0)
+pub fn validate_handshake_path(path: [u8]) -> bool fails { SecurityError } {
+    if path.len() == 0u64 || path[0u64] != 0x2Fu8 || path.len() > 2048u64 {
+        fail .InvalidRequestPath
+    }
+    for i in 0u64..path.len() {
+        let ch: u8 = path[i]
+        if ch == 0x0Du8 || ch == 0x0Au8 || ch == 0x00u8 {
+            fail .HeaderInjectionAttempt
+        }
+        if ch < 0x20u8 || ch == 0x7Fu8 {
+            fail .InvalidRequestPath
+        }
+        if i + 1u64 < path.len() && path[i] == 0x2Eu8 && path[i + 1u64] == 0x2Eu8 {
+            let prev_slash = i == 0u64 || path[i - 1u64] == 0x2Fu8
+            let next_delim = i + 2u64 == path.len() || path[i + 2u64] == 0x2Fu8 || path[i + 2u64] == 0x3Fu8
+            if prev_slash && next_delim {
+                fail .InvalidRequestPath
+            }
+        }
+    }
+    true
+}
+
+/// Adaptive admission guard for Google-scale overload protection.
+/// Sheds NEW upgrades with HTTP 503 + Retry-After before existing connections stall.
+@derive(Eq, Show, Copy)
+pub struct AdmissionGuard {
+    pub draining: bool,
+    pub active_conns: u64,
+    pub max_conns: u64,
+    pub loop_lag_us: u64,
+    pub max_loop_lag_us: u64,
+    pub memory_bytes: u64,
+    pub max_memory_bytes: u64,
+}
+
+pub fn AdmissionGuard.new(max_conns: u64, max_loop_lag_us: u64, max_memory_bytes: u64) -> AdmissionGuard {
+    AdmissionGuard {
+        draining: false,
+        active_conns: 0u64,
+        max_conns,
+        loop_lag_us: 0u64,
+        max_loop_lag_us,
+        memory_bytes: 0u64,
+        max_memory_bytes,
+    }
+}
+
+pub fn AdmissionGuard.check_upgrade(g: AdmissionGuard) -> bool fails { SecurityError } {
+    if g.draining {
+        fail .LoadShed { reason: "draining" }
+    }
+    if g.max_conns > 0u64 && g.active_conns >= g.max_conns {
+        fail .LoadShed { reason: "max_conns" }
+    }
+    if g.max_loop_lag_us > 0u64 && g.loop_lag_us > g.max_loop_lag_us {
+        fail .LoadShed { reason: "event_loop_lag" }
+    }
+    if g.max_memory_bytes > 0u64 && g.memory_bytes > g.max_memory_bytes {
+        fail .LoadShed { reason: "memory_pressure" }
+    }
+    true
+}
+
+/// Integer fixed-point per-connection token bucket (zero float nondeterminism, zero alloc).
+@derive(Eq, Show, Copy)
+pub struct TokenBucket {
+    pub frame_tokens_milli: u64,
+    pub frame_cap_milli: u64,
+    pub frame_rate_per_sec: u64,
+    pub byte_tokens: u64,
+    pub byte_cap: u64,
+    pub byte_rate_per_sec: u64,
+    pub last_refill_ms: u64,
+}
+
+pub fn TokenBucket.from_policy(policy: SecurityPolicy, now_ms: u64) -> TokenBucket {
+    TokenBucket {
+        frame_tokens_milli: policy.burst_frames * 1000u64,
+        frame_cap_milli: policy.burst_frames * 1000u64,
+        frame_rate_per_sec: policy.max_frames_per_sec,
+        byte_tokens: policy.burst_bytes,
+        byte_cap: policy.burst_bytes,
+        byte_rate_per_sec: policy.max_bytes_per_sec,
+        last_refill_ms: now_ms,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TokenBucket.allow(mut b: TokenBucket, payload_bytes: u64, now_ms: u64) -> bool fails { SecurityError } {
+    if now_ms > b.last_refill_ms {
+        let elapsed_ms: u64 = now_ms - b.last_refill_ms
+        // 1 frame/sec == 1000 milli-tokens/sec == 1 milli-token/ms.
+        let add_frames: u64 = elapsed_ms * b.frame_rate_per_sec
+        let next_frames: u64 = b.frame_tokens_milli + add_frames
+        b.frame_tokens_milli = if next_frames > b.frame_cap_milli { b.frame_cap_milli } else { next_frames }
+
+        let add_bytes: u64 = (elapsed_ms * b.byte_rate_per_sec) / 1000u64
+        let next_bytes: u64 = b.byte_tokens + add_bytes
+        b.byte_tokens = if next_bytes > b.byte_cap { b.byte_cap } else { next_bytes }
+        b.last_refill_ms = now_ms
+    }
+
+    if b.frame_tokens_milli < 1000u64 {
+        fail .RateLimitFramesExceeded
+    }
+    if b.byte_tokens < payload_bytes {
+        fail .RateLimitBytesExceeded
+    }
+    b.frame_tokens_milli = b.frame_tokens_milli - 1000u64
+    b.byte_tokens = b.byte_tokens - payload_bytes
+    true
+}
+
+@derive(Eq, Show)
+pub struct AuditEvent {
+    pub timestamp_ms: u64,
+    pub conn_id: u64,
+    pub client_ip: str,
+    pub severity: str,
+    pub action: str,
+    pub detail: str,
+}
+
+pub service AuditSink {
+    fn emit(event: AuditEvent)
+}

@@ -1,0 +1,107 @@
+namespace blood_ws;
+
+test "Google-scale generational ConnToken encodes slot + generation without collision" {
+    let tok = encode_conn_token(249999u64, 42u32)
+    assert decode_token_slot(tok) == 249999u64
+    assert decode_token_gen(tok) == 42u32
+    let next_tok = encode_conn_token(249999u64, 43u32)
+    assert tok != next_tok
+}
+
+test "Google-scale lazy Writable interest prevents idle epoll busy-spin" {
+    let sec = SecurityPolicy.enterprise_default()
+    let slot = ConnSlot.new(1u64, 1u32, DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_MAX_FRAGMENTS, sec, 0u64)
+    let idle = desired_interest(slot)
+    assert idle == std.sys.Interest.of(.Readable)
+
+    slot.tx.push_str("frame")
+    let busy = desired_interest(slot)
+    assert busy == std.sys.Interest.of(.Readable).with(.Writable)
+
+    slot.on_tx_sent(5u64)
+    assert slot.tx_pending() == 0u64
+    assert desired_interest(slot) == std.sys.Interest.of(.Readable)
+}
+
+test "Google-scale AdmissionGuard sheds upgrades on drain, lag, or memory pressure" {
+    let g = AdmissionGuard.new(100u64, 25000u64, 1000u64)
+    assert (try g.check_upgrade()).is_ok()
+
+    g.loop_lag_us = 30000u64
+    assert (try g.check_upgrade()).is_err()
+
+    g.loop_lag_us = 100u64
+    g.memory_bytes = 1001u64
+    assert (try g.check_upgrade()).is_err()
+
+    g.memory_bytes = 500u64
+    g.draining = true
+    assert (try g.check_upgrade()).is_err()
+}
+
+test "Google-scale keyed shard routing resists unkeyed pinning and splits hot rooms" {
+    let counts: [u64; 16] = [0u64; 16]
+    for i in 0u64..1600u64 {
+        let s = keyed_route_shard("room-${i}", 0xA5A5A5A512345678u64, 16u32)
+        counts[s.to_u64()] = counts[s.to_u64()] + 1u64
+    }
+    // Every shard receives balanced traffic (mean = 100).
+    for s in 0u64..16u64 {
+        assert counts[s] > 40u64 && counts[s] < 180u64
+    }
+
+    let b0 = hot_room_bucket(1u64, 16u32)
+    let b1 = hot_room_bucket(2u64, 16u32)
+    assert b0 < 16u32 && b1 < 16u32 && b0 != b1
+}
+
+test "Google-scale CachePadded metrics and Prometheus histogram exposition" {
+    let s0 = new_padded_metrics(0u32)
+    let s1 = new_padded_metrics(1u32)
+    s0.value.active_connections = 125000u64
+    s0.value.load_shed_total = 42u64
+    s0.value.observe_rtt_us(80u64)
+    s0.value.observe_rtt_us(1500u64)
+    s0.value.record_close(.PolicyViolation)
+    s1.value.active_connections = 125000u64
+    s1.value.event_loop_lag_us = 320u64
+
+    let snap = RegistrySnapshot.aggregate([s0.value, s1.value])
+    assert snap.active_connections == 250000u64
+    assert snap.load_shed == 42u64
+    assert snap.close_1008 == 1u64
+    assert snap.max_event_loop_lag_us == 320u64
+    assert snap.rtt_buckets[0u64] == 1u64
+    assert snap.rtt_buckets[5u64] == 2u64
+
+    let prom = render_prometheus(snap)
+    assert prom.contains("bloodws_rtt_us_bucket{le=\"+Inf\"} 2")
+    assert prom.contains("bloodws_close_codes_total{code=\"1008\"} 1")
+    assert prom.contains("bloodws_handshakes_total{result=\"load_shed\"} 42")
+    assert prom.contains("bloodws_event_loop_lag_us 320")
+}
+
+test "Google-scale integer fixed-point TokenBucket bursts, throttles, and refills" {
+    let pol = SecurityPolicy.enterprise_default()
+    pol.max_frames_per_sec = 10u64
+    pol.burst_frames = 2u64
+    let bucket = TokenBucket.from_policy(pol, 1000u64)
+    assert (try bucket.allow(64u64, 1000u64)).is_ok()
+    assert (try bucket.allow(64u64, 1000u64)).is_ok()
+    assert (try bucket.allow(64u64, 1000u64)).is_err()
+    // After 100ms at 10 frames/sec, exactly 1 frame refills.
+    assert (try bucket.allow(64u64, 1100u64)).is_ok()
+    assert (try bucket.allow(64u64, 1100u64)).is_err()
+}
+
+test "Google-scale WsApp readiness flips immediately on drain and 10M drain plan" {
+    let app = WsApp.new("edge-ws")
+    assert app.healthz_ok()
+    assert app.readyz_ok()
+    app.begin_drain()
+    assert app.healthz_ok()
+    assert !app.readyz_ok()
+
+    let plan = DrainPlan.build(10000000u64, 45000u64)
+    assert plan.target_closes_per_sec == 222223u64
+}

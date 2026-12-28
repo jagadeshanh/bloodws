@@ -1,0 +1,156 @@
+namespace blood_ws;
+
+/// RFC 6455 section 1.3 handshake GUID appended to client Sec-WebSocket-Key.
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub const FIN_BIT: u8 = 0x80u8
+pub const RSV1_BIT: u8 = 0x40u8
+pub const RSV2_BIT: u8 = 0x20u8
+pub const RSV3_BIT: u8 = 0x10u8
+pub const RSV_MASK: u8 = 0x70u8
+pub const MASK_BIT: u8 = 0x80u8
+pub const PAYLOAD_LEN_MASK: u8 = 0x7Fu8
+
+pub const LEN_EXT_16: u8 = 126u8
+pub const LEN_EXT_64: u8 = 127u8
+
+pub const MAX_CONTROL_PAYLOAD: u64 = 125u64
+pub const MAX_HANDSHAKE_BYTES: u64 = 4096u64
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 1048576u64
+pub const DEFAULT_MAX_FRAGMENTS: u64 = 64u64
+pub const DEFAULT_RING_CAPACITY: u64 = 16384u64
+
+@derive(Eq, Show, Copy)
+pub enum Opcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+pub fn Opcode.from_u8(raw: u8) -> Option<Opcode> {
+    if raw == 0x0u8 { .Some(.Continuation) }
+    else if raw == 0x1u8 { .Some(.Text) }
+    else if raw == 0x2u8 { .Some(.Binary) }
+    else if raw == 0x8u8 { .Some(.Close) }
+    else if raw == 0x9u8 { .Some(.Ping) }
+    else if raw == 0xAu8 { .Some(.Pong) }
+    else { .None }
+}
+
+pub fn Opcode.to_u8(op: Opcode) -> u8 {
+    match op {
+        .Continuation => 0x0u8,
+        .Text => 0x1u8,
+        .Binary => 0x2u8,
+        .Close => 0x8u8,
+        .Ping => 0x9u8,
+        .Pong => 0xAu8,
+    }
+}
+
+pub fn Opcode.is_control(op: Opcode) -> bool {
+    match op {
+        .Close | .Ping | .Pong => true,
+        .Continuation | .Text | .Binary => false,
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum CloseCode {
+    NormalClosure,
+    GoingAway,
+    ProtocolError,
+    UnsupportedData,
+    InvalidPayloadData,
+    PolicyViolation,
+    MessageTooBig,
+    MandatoryExtension,
+    InternalError,
+    AppDefined { code: u16 },
+}
+
+pub fn CloseCode.from_wire(raw: u16) -> Option<CloseCode> {
+    if raw == 1000u16 { .Some(.NormalClosure) }
+    else if raw == 1001u16 { .Some(.GoingAway) }
+    else if raw == 1002u16 { .Some(.ProtocolError) }
+    else if raw == 1003u16 { .Some(.UnsupportedData) }
+    else if raw == 1007u16 { .Some(.InvalidPayloadData) }
+    else if raw == 1008u16 { .Some(.PolicyViolation) }
+    else if raw == 1009u16 { .Some(.MessageTooBig) }
+    else if raw == 1010u16 { .Some(.MandatoryExtension) }
+    else if raw == 1011u16 { .Some(.InternalError) }
+    else if raw >= 3000u16 && raw <= 4999u16 { .Some(.AppDefined { code: raw }) }
+    else { .None }
+}
+
+pub fn CloseCode.to_u16(code: CloseCode) -> u16 {
+    match code {
+        .NormalClosure => 1000u16,
+        .GoingAway => 1001u16,
+        .ProtocolError => 1002u16,
+        .UnsupportedData => 1003u16,
+        .InvalidPayloadData => 1007u16,
+        .PolicyViolation => 1008u16,
+        .MessageTooBig => 1009u16,
+        .MandatoryExtension => 1010u16,
+        .InternalError => 1011u16,
+        .AppDefined { code: raw } => raw,
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub struct FrameHeader {
+    pub fin: bool,
+    pub rsv1: bool,
+    pub rsv2: bool,
+    pub rsv3: bool,
+    pub opcode: Opcode,
+    pub masked: bool,
+    pub mask_key: [u8; 4],
+    pub payload_len: u64,
+    pub header_len: u64,
+}
+
+@derive(Eq, Show)
+pub enum WsError {
+    Incomplete,
+    HandshakeTooLarge,
+    MalformedRequestLine,
+    MissingHostHeader,
+    MissingUpgradeHeader,
+    MissingConnectionUpgrade,
+    UnsupportedVersion { value: str },
+    MissingWebSocketKey,
+    InvalidWebSocketKey,
+    DuplicateHeader { name: str },
+    InvalidSubprotocol,
+    ReservedBitsSet { bits: u8 },
+    ReservedOpcode { opcode: u8 },
+    UnmaskedClientFrame,
+    NonMinimalLengthEncoding,
+    PayloadLengthHighBitSet,
+    ControlFrameFragmented,
+    ControlFrameTooLarge { len: u64 },
+    MessageTooBig { len: u64 },
+    TooManyFragments { count: u64 },
+    UnexpectedContinuation,
+    ExpectedContinuation,
+    InvalidUtf8,
+    TruncatedClosePayload,
+    InvalidCloseCode { code: u16 },
+    InputTooLarge { len: u64 },
+    OutputBufferFull,
+}
+
+pub fn WsError.close_code(err: WsError) -> Option<CloseCode> {
+    match err {
+        .Incomplete => .None,
+        .MessageTooBig { .. } | .TooManyFragments { .. } => .Some(.MessageTooBig),
+        .InvalidUtf8 => .Some(.InvalidPayloadData),
+        .OutputBufferFull => .Some(.InternalError),
+        _ => .Some(.ProtocolError),
+    }
+}

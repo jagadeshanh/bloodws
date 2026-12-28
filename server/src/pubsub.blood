@@ -1,0 +1,391 @@
+namespace blood_ws;
+
+// HashDoS-safe, O(1) indexed Rooms, Channels, Presence, and wildcard pub/sub engine.
+// Uses std.SecureMap (SipHash-seeded) for room & subscription lookups and maintains
+// reverse `conn_id -> rooms/patterns` indexes so disconnect cleanup runs in O(k)
+// instead of scanning every room and subscription on the shard.
+
+@derive(Eq, Show, Copy)
+pub enum PubSubError {
+    InvalidTopicName,
+    RoomFull { cap: u64 },
+    TooManySubscriptions { cap: u64 },
+    AlreadyMember,
+    NotMember,
+    PermissionDenied,
+}
+
+@derive(Eq, Show, Copy)
+pub enum RoomRole {
+    Owner,
+    Moderator,
+    Member,
+    Subscriber,
+}
+
+@derive(Eq, Show)
+pub struct Member {
+    pub conn_id: u64,
+    pub subject: str,
+    pub role: RoomRole,
+    pub joined_at_ms: u64,
+}
+
+pub struct Room {
+    pub name: str,
+    pub max_members: u64,
+    pub members: std.SecureMap<u64, Member>,
+    pub total_messages: u64,
+}
+
+pub fn Room.new(name: str, max_members: u64, key: std.crypto.SipKey) -> Room {
+    Room {
+        name: name.clone(),
+        max_members,
+        members: std.SecureMap.with_key<u64, Member>(key),
+        total_messages: 0u64,
+    }
+}
+
+pub fn Room.join(mut r: Room, move member: Member) -> u64 fails { PubSubError } {
+    if r.members.contains(member.conn_id) {
+        fail .AlreadyMember
+    }
+    if r.max_members > 0u64 && r.members.len() >= r.max_members {
+        fail .RoomFull { cap: r.max_members }
+    }
+    let cid: u64 = member.conn_id
+    r.members.insert(cid, move member)
+    r.members.len()
+}
+
+pub fn Room.leave(mut r: Room, conn_id: u64) -> Option<Member> {
+    r.members.remove(conn_id)
+}
+
+pub fn Room.member_count(r: Room) -> u64 {
+    r.members.len()
+}
+
+/// Validate topic/room identifier: non-empty, <= 128 bytes, safe ASCII subset,
+/// no empty dot segments (".a", "a.", "a..b"), and '>' allowed only as final byte.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_topic(topic: [u8]) -> bool {
+    let n: u64 = topic.len()
+    if n == 0u64 || n > 128u64 {
+        return false
+    }
+    if topic[0u64] == 0x2Eu8 || topic[n - 1u64] == 0x2Eu8 {
+        return false
+    }
+    for i in 0u64..n {
+        let c: u8 = topic[i]
+        let ok = (c >= 0x61u8 && c <= 0x7Au8)
+            || (c >= 0x41u8 && c <= 0x5Au8)
+            || (c >= 0x30u8 && c <= 0x39u8)
+            || c == 0x2Eu8
+            || c == 0x5Fu8
+            || c == 0x2Du8
+            || c == 0x2Fu8
+            || c == 0x2Au8
+            || c == 0x3Eu8
+        if !ok {
+            return false
+        }
+        if c == 0x2Eu8 && i + 1u64 < n && topic[i + 1u64] == 0x2Eu8 {
+            return false
+        }
+        if c == 0x3Eu8 && i + 1u64 != n {
+            return false
+        }
+    }
+    true
+}
+
+/// Match concrete dot-separated topic against wildcard pattern ('*' one seg, '>' trailing).
+pub fn topic_matches(pattern: str, topic: str) -> bool {
+    let pat_segs = pattern.split(".")
+    let top_segs = topic.split(".")
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+
+    while pi < pat_segs.len() && ti < top_segs.len() {
+        let p = pat_segs[pi]
+        if p == ">" {
+            return pi + 1u64 == pat_segs.len()
+        }
+        if p != "*" && p != top_segs[ti] {
+            return false
+        }
+        pi = pi + 1u64
+        ti = ti + 1u64
+    }
+
+    pi == pat_segs.len() && ti == top_segs.len()
+}
+
+pub struct PubSubHub {
+    pub max_rooms: u64,
+    pub default_room_cap: u64,
+    pub max_subs_per_conn: u64,
+    pub sip_key: std.crypto.SipKey,
+    pub rooms: std.SecureMap<str, Room>,
+    pub conn_rooms: std.SecureMap<u64, Vec<str>>,
+    pub wildcard_subs: std.SecureMap<str, Vec<u64>>,
+    pub conn_subs: std.SecureMap<u64, Vec<str>>,
+    pub subjects: std.SecureMap<str, u64>,
+    pub conn_subject: std.SecureMap<u64, str>,
+}
+
+/// Deterministic seeded hub builder (ideal for reproducible tests & VM runs).
+pub fn PubSubHub.with_key(
+    max_rooms: u64,
+    default_room_cap: u64,
+    max_subs_per_conn: u64,
+    sip_key: std.crypto.SipKey,
+) -> PubSubHub {
+    PubSubHub {
+        max_rooms,
+        default_room_cap,
+        max_subs_per_conn,
+        sip_key,
+        rooms: std.SecureMap.with_key<str, Room>(sip_key),
+        conn_rooms: std.SecureMap.with_key<u64, Vec<str>>(sip_key),
+        wildcard_subs: std.SecureMap.with_key<str, Vec<u64>>(sip_key),
+        conn_subs: std.SecureMap.with_key<u64, Vec<str>>(sip_key),
+        subjects: std.SecureMap.with_key<str, u64>(sip_key),
+        conn_subject: std.SecureMap.with_key<u64, str>(sip_key),
+    }
+}
+
+/// Production constructor seeded from OS CSPRNG (`std.sys.Random`).
+pub fn PubSubHub.new(
+    max_rooms: u64,
+    default_room_cap: u64,
+    max_subs_per_conn: u64,
+) -> PubSubHub needs { std.sys.Random } fails { std.sys.IoError } {
+    let key: std.crypto.SipKey = try {
+        std.crypto.SipKey.random()?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+    PubSubHub.with_key(max_rooms, default_room_cap, max_subs_per_conn, key)
+}
+
+pub fn PubSubHub.room_count(h: PubSubHub) -> u64 {
+    h.rooms.len()
+}
+
+pub fn PubSubHub.join_room(mut h: PubSubHub, room_name: str, move member: Member) -> u64 fails { PubSubError } {
+    if !is_valid_topic(room_name) {
+        fail .InvalidTopicName
+    }
+    let cid: u64 = member.conn_id
+    let count: u64 = match h.rooms.remove(room_name) {
+        .Some(room) => {
+            let r = room
+            let res = try { r.join(move member)? } catch {
+                e => {
+                    h.rooms.insert(room_name.clone(), move r)
+                    fail e
+                }
+            }
+            h.rooms.insert(room_name.clone(), move r)
+            res
+        }
+        .None => {
+            if h.max_rooms > 0u64 && h.rooms.len() >= h.max_rooms {
+                fail .RoomFull { cap: h.max_rooms }
+            }
+            let r = Room.new(room_name, h.default_room_cap, h.sip_key)
+            let c = r.join(move member)?
+            h.rooms.insert(room_name.clone(), move r)
+            c
+        }
+    }
+
+    let list: Vec<str> = h.conn_rooms.remove(cid) ?? Vec.new<str>()
+    list.push(room_name.clone())
+    h.conn_rooms.insert(cid, move list)
+    count
+}
+
+pub fn PubSubHub.leave_room(mut h: PubSubHub, room_name: str, conn_id: u64) -> Option<Member> {
+    let left: Option<Member> = match h.rooms.remove(room_name) {
+        .Some(room) => {
+            let r = room
+            let m = r.leave(conn_id)
+            if r.member_count() > 0u64 {
+                h.rooms.insert(room_name.clone(), move r)
+            }
+            m
+        }
+        .None => .None,
+    }
+    if left.is_some() {
+        if h.conn_rooms.remove(conn_id) is .Some(list) {
+            let kept = Vec.new<str>()
+            for name in move list {
+                if name != room_name {
+                    kept.push(move name)
+                }
+            }
+            if kept.len() > 0u64 {
+                h.conn_rooms.insert(conn_id, move kept)
+            }
+        }
+    }
+    left
+}
+
+pub fn PubSubHub.subscribe(mut h: PubSubHub, conn_id: u64, pattern: str) fails { PubSubError } {
+    if !is_valid_topic(pattern) {
+        fail .InvalidTopicName
+    }
+    let existing = h.conn_subs.remove(conn_id) ?? Vec.new<str>()
+    for p in existing {
+        if p == pattern {
+            h.conn_subs.insert(conn_id, move existing)
+            return
+        }
+    }
+    if h.max_subs_per_conn > 0u64 && existing.len() >= h.max_subs_per_conn {
+        h.conn_subs.insert(conn_id, move existing)
+        fail .TooManySubscriptions { cap: h.max_subs_per_conn }
+    }
+    existing.push(pattern.clone())
+    h.conn_subs.insert(conn_id, move existing)
+
+    let subs = h.wildcard_subs.remove(pattern) ?? Vec.new<u64>()
+    subs.push(conn_id)
+    h.wildcard_subs.insert(pattern.clone(), move subs)
+}
+
+/// Remove a single wildcard or exact topic subscription for a connection.
+pub fn PubSubHub.unsubscribe(mut h: PubSubHub, conn_id: u64, pattern: str) -> bool {
+    let found: bool = false
+    if h.conn_subs.remove(conn_id) is .Some(existing) {
+        let kept = Vec.new<str>()
+        for p in move existing {
+            if p == pattern {
+                found = true
+            } else {
+                kept.push(move p)
+            }
+        }
+        if kept.len() > 0u64 {
+            h.conn_subs.insert(conn_id, move kept)
+        }
+    }
+    if found {
+        if h.wildcard_subs.remove(pattern) is .Some(cids) {
+            let kept_ids = Vec.new<u64>()
+            for id in cids {
+                if id != conn_id {
+                    kept_ids.push(id)
+                }
+            }
+            if kept_ids.len() > 0u64 {
+                h.wildcard_subs.insert(pattern.clone(), move kept_ids)
+            }
+        }
+    }
+    found
+}
+
+/// Register a connection's subject/handle for 1-to-1 direct messaging (DM).
+pub fn PubSubHub.register_subject(mut h: PubSubHub, conn_id: u64, subject: str) fails { PubSubError } {
+    if !is_valid_topic(subject) {
+        fail .InvalidTopicName
+    }
+    if h.conn_subject.remove(conn_id) is .Some(prev) {
+        let _ = h.subjects.remove(prev)
+    }
+    h.subjects.insert(subject.clone(), conn_id)
+    h.conn_subject.insert(conn_id, subject.clone())
+}
+
+/// Resolve a 1-to-1 DM recipient connection ID by subject handle.
+pub fn PubSubHub.resolve_direct(mut h: PubSubHub, target_subject: str) -> Option<u64> {
+    match h.subjects.remove(target_subject) {
+        .Some(cid) => {
+            h.subjects.insert(target_subject.clone(), cid)
+            .Some(cid)
+        }
+        .None => .None,
+    }
+}
+
+/// O(k) disconnect cleanup via reverse indexes (never scans unrelated rooms/subs).
+pub fn PubSubHub.cleanup_connection(mut h: PubSubHub, conn_id: u64) -> u64 {
+    let removed: u64 = 0u64
+
+    if h.conn_subject.remove(conn_id) is .Some(subj) {
+        let _ = h.subjects.remove(subj)
+    }
+
+    if h.conn_rooms.remove(conn_id) is .Some(rooms_list) {
+        for rname in move rooms_list {
+            if h.rooms.remove(rname) is .Some(room) {
+                let r = room
+                if r.leave(conn_id).is_some() {
+                    removed = removed + 1u64
+                }
+                if r.member_count() > 0u64 {
+                    h.rooms.insert(rname.clone(), move r)
+                }
+            }
+        }
+    }
+
+    if h.conn_subs.remove(conn_id) is .Some(subs_list) {
+        for pat in move subs_list {
+            if h.wildcard_subs.remove(pat) is .Some(cids) {
+                let kept = Vec.new<u64>()
+                for id in cids {
+                    if id != conn_id {
+                        kept.push(id)
+                    } else {
+                        removed = removed + 1u64
+                    }
+                }
+                if kept.len() > 0u64 {
+                    h.wildcard_subs.insert(pat.clone(), move kept)
+                }
+            }
+        }
+    }
+
+    removed
+}
+
+/// Collect deduplicated recipient conn_ids matching an exact room OR wildcard subscription.
+pub fn PubSubHub.resolve_recipients(mut h: PubSubHub, channel: str, exclude_conn: Option<u64>) -> Vec<u64> {
+    let seen = std.SecureMap.with_key<u64, bool>(h.sip_key)
+    let out = Vec.new<u64>()
+
+    if h.rooms.remove(channel) is .Some(room) {
+        let r = room
+        r.total_messages = r.total_messages + 1u64
+        r.members.for_each { cid, _m =>
+            if exclude_conn != .Some(cid) && !seen.contains(cid) {
+                seen.insert(cid, true)
+                out.push(cid)
+            }
+        }
+        h.rooms.insert(channel.clone(), move r)
+    }
+
+    h.wildcard_subs.for_each { pat, cids =>
+        if topic_matches(pat, channel) {
+            for cid in cids {
+                if exclude_conn != .Some(cid) && !seen.contains(cid) {
+                    seen.insert(cid, true)
+                    out.push(cid)
+                }
+            }
+        }
+    }
+
+    out
+}

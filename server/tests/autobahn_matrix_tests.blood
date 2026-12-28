@@ -1,0 +1,89 @@
+namespace blood_ws;
+
+test "Autobahn 1.x — rejects HTTP/1.0, missing Host, duplicate and non-canonical keys" {
+    // HTTP/1.0 rejected
+    let r1 = try parse_upgrade("GET /ws HTTP/1.0\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    assert r1.is_err()
+
+    // Missing Host rejected
+    let r2 = try parse_upgrade("GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    assert r2.is_err()
+
+    // Duplicate Sec-WebSocket-Key rejected
+    let r3 = try parse_upgrade("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    assert r3.is_err()
+
+    // Duplicate Host rejected (RFC 7230 §5.4)
+    let r4 = try parse_upgrade("GET /ws HTTP/1.1\r\nHost: a\r\nHost: b\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    assert r4.is_err()
+
+    // Canonical Base64 key validation (index 21 must have zero low-4 bits: A|Q|g|w)
+    assert is_valid_ws_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert !is_valid_ws_key("dGhlIHNhbXBsZSBub25jZB==")
+    assert !is_valid_ws_key("short==")
+}
+
+test "Autobahn 1.x — drops unsafe Sec-WebSocket-Protocol token chars" {
+    assert is_valid_http_token("chat.v1")
+    assert !is_valid_http_token("chat;evil")
+    assert !is_valid_http_token("bad space")
+}
+
+test "Autobahn 3.x / 4.x — rejects all RSV combos and all 10 reserved opcodes" {
+    for op in [0x3u8, 0x4u8, 0x5u8, 0x6u8, 0x7u8, 0xBu8, 0xCu8, 0xDu8, 0xEu8, 0xFu8] {
+        let frame: [u8; 6] = [0x80u8 | op, 0x80u8, 1u8, 2u8, 3u8, 4u8]
+        assert (try parse_header(frame, 1024u64)).is_err()
+    }
+    for rsv in [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8] {
+        let frame: [u8; 6] = [0x81u8 | rsv, 0x80u8, 1u8, 2u8, 3u8, 4u8]
+        assert (try parse_header(frame, 1024u64)).is_err()
+    }
+}
+
+test "Autobahn 5.x — enforces masking, minimal lengths, and MSB-64 zero" {
+    // Unmasked client frame
+    assert (try parse_header([0x81u8, 0x00u8], 1024u64)).is_err()
+    // Non-minimal 16-bit encoding (< 126)
+    assert (try parse_header([0x82u8, 0xFEu8, 0x00u8, 0x7Du8, 0u8, 0u8, 0u8, 0u8], 1024u64)).is_err()
+    // Non-minimal 64-bit encoding (< 65536)
+    assert (try parse_header([0x82u8, 0xFFu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8], 100000u64)).is_err()
+    // MSB set in 64-bit length
+    assert (try parse_header([0x82u8, 0xFFu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8, 0u8], 100000u64)).is_err()
+}
+
+test "Autobahn 5.x — enforces cumulative fragment byte and count limits" {
+    let codec = FrameCodec.with_limits(10u64, 2u64)
+    let f1: [u8; 12] = [0x02u8, 0x86u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    let _ = codec.decode_next(mut f1)?
+    // Second fragment adds 5 bytes -> cumulative 11 > 10 must fail with MessageTooBig.
+    let f2: [u8; 11] = [0x80u8, 0x85u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+    assert (try codec.decode_next(mut f2)).is_err()
+
+    let c2 = FrameCodec.with_limits(1024u64, 2u64)
+    let a1: [u8; 7] = [0x02u8, 0x81u8, 0u8, 0u8, 0u8, 0u8, 0x41u8]
+    let a2: [u8; 7] = [0x00u8, 0x81u8, 0u8, 0u8, 0u8, 0u8, 0x42u8]
+    let a3: [u8; 7] = [0x80u8, 0x81u8, 0u8, 0u8, 0u8, 0u8, 0x43u8]
+    let _ = c2.decode_next(mut a1)?
+    let _ = c2.decode_next(mut a2)?
+    assert (try c2.decode_next(mut a3)).is_err()
+}
+
+test "Autobahn 7.x — Close status code RFC 6455 §7.4.1 matrix" {
+    assert CloseCode.from_wire(1000u16).is_some()
+    assert CloseCode.from_wire(1001u16).is_some()
+    assert CloseCode.from_wire(1002u16).is_some()
+    assert CloseCode.from_wire(1003u16).is_some()
+    assert CloseCode.from_wire(1004u16).is_none()
+    assert CloseCode.from_wire(1005u16).is_none()
+    assert CloseCode.from_wire(1006u16).is_none()
+    assert CloseCode.from_wire(1007u16).is_some()
+    assert CloseCode.from_wire(1008u16).is_some()
+    assert CloseCode.from_wire(1009u16).is_some()
+    assert CloseCode.from_wire(1010u16).is_some()
+    assert CloseCode.from_wire(1011u16).is_some()
+    assert CloseCode.from_wire(1015u16).is_none()
+    assert CloseCode.from_wire(2999u16).is_none()
+    assert CloseCode.from_wire(3000u16).is_some()
+    assert CloseCode.from_wire(4999u16).is_some()
+    assert CloseCode.from_wire(5000u16).is_none()
+}

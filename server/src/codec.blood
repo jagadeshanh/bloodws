@@ -1,0 +1,297 @@
+namespace blood_ws;
+
+// Streaming, zero-copy RFC 6455 section 5.2 frame decoder and encoder.
+// Enforces masking, RSV bits, minimal length encodings, control bounds, Close codes,
+// cumulative fragment byte/count limits, and UTF-8 validation on inbound and outbound Close.
+
+@derive(Eq, Show, Copy)
+pub struct DecodedFrame {
+    pub header: FrameHeader,
+    pub payload_offset: u64,
+    pub payload_len: u64,
+    pub total_bytes: u64,
+}
+
+@budget(max_heap_allocs: 0)
+pub fn parse_header(buf: [u8], max_message_bytes: u64) -> FrameHeader fails { WsError } {
+    if buf.len() < 2u64 {
+        fail .Incomplete
+    }
+
+    let b0: u8 = buf[0u64]
+    let b1: u8 = buf[1u64]
+
+    let fin: bool = (b0 & FIN_BIT) != 0u8
+    let rsv_bits: u8 = b0 & RSV_MASK
+    if rsv_bits != 0u8 {
+        fail .ReservedBitsSet { bits: rsv_bits }
+    }
+
+    let raw_op: u8 = b0 & 0x0Fu8
+    let .Some(opcode) = Opcode.from_u8(raw_op) else {
+        fail .ReservedOpcode { opcode: raw_op }
+    }
+
+    let masked: bool = (b1 & MASK_BIT) != 0u8
+    if !masked {
+        fail .UnmaskedClientFrame
+    }
+
+    let len7: u8 = b1 & PAYLOAD_LEN_MASK
+    let header_len: u64 = 2u64
+    let payload_len: u64 = len7.to_u64()
+
+    if len7 == LEN_EXT_16 {
+        if buf.len() < 4u64 {
+            fail .Incomplete
+        }
+        payload_len = (buf[2u64].to_u64() << 8u64) | buf[3u64].to_u64()
+        if payload_len < 126u64 {
+            fail .NonMinimalLengthEncoding
+        }
+        header_len = 4u64
+    } else if len7 == LEN_EXT_64 {
+        if buf.len() < 10u64 {
+            fail .Incomplete
+        }
+        if (buf[2u64] & 0x80u8) != 0u8 {
+            fail .PayloadLengthHighBitSet
+        }
+        payload_len = (buf[2u64].to_u64() << 56u64)
+            | (buf[3u64].to_u64() << 48u64)
+            | (buf[4u64].to_u64() << 40u64)
+            | (buf[5u64].to_u64() << 32u64)
+            | (buf[6u64].to_u64() << 24u64)
+            | (buf[7u64].to_u64() << 16u64)
+            | (buf[8u64].to_u64() << 8u64)
+            | buf[9u64].to_u64()
+        if payload_len < 65536u64 {
+            fail .NonMinimalLengthEncoding
+        }
+        header_len = 10u64
+    }
+
+    if opcode.is_control() {
+        if !fin {
+            fail .ControlFrameFragmented
+        }
+        if payload_len > MAX_CONTROL_PAYLOAD {
+            fail .ControlFrameTooLarge { len: payload_len }
+        }
+    }
+
+    if payload_len > max_message_bytes {
+        fail .MessageTooBig { len: payload_len }
+    }
+
+    if buf.len() < header_len + 4u64 {
+        fail .Incomplete
+    }
+
+    let mask_key: [u8; 4] = [
+        buf[header_len],
+        buf[header_len + 1u64],
+        buf[header_len + 2u64],
+        buf[header_len + 3u64],
+    ]
+    header_len = header_len + 4u64
+
+    FrameHeader {
+        fin,
+        rsv1: (b0 & RSV1_BIT) != 0u8,
+        rsv2: (b0 & RSV2_BIT) != 0u8,
+        rsv3: (b0 & RSV3_BIT) != 0u8,
+        opcode,
+        masked,
+        mask_key,
+        payload_len,
+        header_len,
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub struct FrameCodec {
+    pub in_fragment: bool,
+    pub frag_is_text: bool,
+    pub frag_count: u64,
+    pub frag_bytes: u64,
+    pub max_fragments: u64,
+    pub max_message_bytes: u64,
+    pub utf8: Utf8Dfa,
+}
+
+pub fn FrameCodec.new(max_message_bytes: u64) -> FrameCodec {
+    let limit = if max_message_bytes == 0u64 { DEFAULT_MAX_MESSAGE_BYTES } else { max_message_bytes }
+    FrameCodec {
+        in_fragment: false,
+        frag_is_text: false,
+        frag_count: 0u64,
+        frag_bytes: 0u64,
+        max_fragments: DEFAULT_MAX_FRAGMENTS,
+        max_message_bytes: limit,
+        utf8: Utf8Dfa.new(),
+    }
+}
+
+pub fn FrameCodec.with_limits(max_message_bytes: u64, max_fragments: u64) -> FrameCodec {
+    let c = FrameCodec.new(max_message_bytes)
+    c.max_fragments = if max_fragments == 0u64 { DEFAULT_MAX_FRAGMENTS } else { max_fragments }
+    c
+}
+
+pub fn FrameCodec.decode_next(mut c: FrameCodec, mut buf: [u8]) -> DecodedFrame fails { WsError } {
+    let hdr = parse_header(buf, c.max_message_bytes)?
+    let plen: u64 = hdr.payload_len
+    let total: u64 = hdr.header_len + plen
+
+    if buf.len() < total {
+        fail .Incomplete
+    }
+
+    if !hdr.opcode.is_control() {
+        if hdr.opcode is .Continuation {
+            if !c.in_fragment {
+                fail .UnexpectedContinuation
+            }
+            if c.frag_count + 1u64 > c.max_fragments {
+                fail .TooManyFragments { count: c.frag_count + 1u64 }
+            }
+            if c.frag_bytes + plen > c.max_message_bytes {
+                fail .MessageTooBig { len: c.frag_bytes + plen }
+            }
+        } else if c.in_fragment {
+            fail .ExpectedContinuation
+        }
+    }
+
+    let _ = unmask_in_place(mut buf[hdr.header_len..total], hdr.mask_key, 0u64)
+    let payload = buf[hdr.header_len..total]
+
+    match hdr.opcode {
+        .Text => {
+            c.utf8.reset()
+            if !c.utf8.feed(payload) {
+                fail .InvalidUtf8
+            }
+            if hdr.fin {
+                if !c.utf8.finish() {
+                    fail .InvalidUtf8
+                }
+                c.in_fragment = false
+                c.frag_is_text = false
+                c.frag_count = 0u64
+                c.frag_bytes = 0u64
+            } else {
+                c.in_fragment = true
+                c.frag_is_text = true
+                c.frag_count = 1u64
+                c.frag_bytes = plen
+            }
+        }
+        .Binary => {
+            if !hdr.fin {
+                c.in_fragment = true
+                c.frag_is_text = false
+                c.frag_count = 1u64
+                c.frag_bytes = plen
+            }
+        }
+        .Continuation => {
+            c.frag_count = c.frag_count + 1u64
+            c.frag_bytes = c.frag_bytes + plen
+            if c.frag_is_text {
+                if !c.utf8.feed(payload) {
+                    fail .InvalidUtf8
+                }
+                if hdr.fin && !c.utf8.finish() {
+                    fail .InvalidUtf8
+                }
+            }
+            if hdr.fin {
+                c.in_fragment = false
+                c.frag_is_text = false
+                c.frag_count = 0u64
+                c.frag_bytes = 0u64
+            }
+        }
+        .Close => {
+            if plen == 1u64 {
+                fail .TruncatedClosePayload
+            }
+            if plen >= 2u64 {
+                let raw_code: u16 = (payload[0u64].to_u16() << 8u16) | payload[1u64].to_u16()
+                if CloseCode.from_wire(raw_code).is_none() {
+                    fail .InvalidCloseCode { code: raw_code }
+                }
+                if plen > 2u64 && !is_valid_utf8(payload[2u64..plen]) {
+                    fail .InvalidUtf8
+                }
+            }
+        }
+        .Ping | .Pong => {}
+    }
+
+    DecodedFrame {
+        header: hdr,
+        payload_offset: hdr.header_len,
+        payload_len: plen,
+        total_bytes: total,
+    }
+}
+
+/// Encode an unmasked server-to-client RFC 6455 frame into a reusable Bytes buffer.
+pub fn encode_server_frame(opcode: Opcode, fin: bool, payload: [u8], mut out: std.bytes.Bytes) {
+    let plen: u64 = payload.len()
+    let b0: u8 = (if fin { FIN_BIT } else { 0u8 }) | opcode.to_u8()
+    out.push_byte(b0)
+
+    if plen < 126u64 {
+        out.push_byte(plen.to_u8())
+    } else if plen <= 65535u64 {
+        out.push_byte(LEN_EXT_16)
+        out.push_u16_be(plen.to_u16())
+    } else {
+        out.push_byte(LEN_EXT_64)
+        out.push_u64_be(plen)
+    }
+
+    out.push_bytes(payload)
+}
+
+/// Encode a server frame header only (for zero-copy scatter/gather `Net.send_vectored2`).
+@budget(max_heap_allocs: 0)
+pub fn encode_server_header(opcode: Opcode, fin: bool, payload_len: u64, mut hdr_out: [u8; 10]) -> u64 {
+    hdr_out[0u64] = (if fin { FIN_BIT } else { 0u8 }) | opcode.to_u8()
+    if payload_len < 126u64 {
+        hdr_out[1u64] = payload_len.to_u8()
+        2u64
+    } else if payload_len <= 65535u64 {
+        hdr_out[1u64] = LEN_EXT_16
+        hdr_out[2u64] = ((payload_len >> 8u64) & 0xFFu64).to_u8()
+        hdr_out[3u64] = (payload_len & 0xFFu64).to_u8()
+        4u64
+    } else {
+        hdr_out[1u64] = LEN_EXT_64
+        for i in 0u64..8u64 {
+            let shift: u64 = (7u64 - i) * 8u64
+            hdr_out[2u64 + i] = ((payload_len >> shift) & 0xFFu64).to_u8()
+        }
+        10u64
+    }
+}
+
+/// Encode a Close frame validating UTF-8 reason and RFC 6455 125-byte control cap.
+pub fn encode_close(code: CloseCode, reason: str, mut out: std.bytes.Bytes) fails { WsError } {
+    let rbytes: [u8] = reason
+    if !is_valid_utf8(rbytes) {
+        fail .InvalidUtf8
+    }
+    let plen: u64 = 2u64 + rbytes.len()
+    if plen > MAX_CONTROL_PAYLOAD {
+        fail .ControlFrameTooLarge { len: plen }
+    }
+    out.push_byte(FIN_BIT | Opcode.Close.to_u8())
+    out.push_byte(plen.to_u8())
+    out.push_u16_be(code.to_u16())
+    out.push_bytes(rbytes)
+}

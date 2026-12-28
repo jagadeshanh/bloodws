@@ -1,0 +1,248 @@
+namespace blood_ws;
+
+// Cache-line-padded, lock-free per-shard Prometheus & SRE observability registry.
+// Exports full cumulative RTT histograms, close-code breakdown, event-loop lag,
+// and admission load-shed counters for SLO burn-rate alerting.
+
+@derive(Eq, Show, Copy)
+pub struct ShardMetrics {
+    pub shard_id: u32,
+    pub active_connections: u64,
+    pub active_rooms: u64,
+    pub total_handshakes_ok: u64,
+    pub total_handshakes_rejected: u64,
+    pub load_shed_total: u64,
+    pub frames_in_total: u64,
+    pub frames_out_total: u64,
+    pub bytes_in_total: u64,
+    pub bytes_out_total: u64,
+    pub rate_limited_total: u64,
+    pub auth_denied_total: u64,
+    pub slow_disconnects_total: u64,
+    pub protocol_errors_total: u64,
+    pub pubsub_fanout_deliveries: u64,
+    pub tx_queue_bytes: u64,
+    pub event_loop_lag_us: u64,
+    pub close_1000_total: u64,
+    pub close_1001_total: u64,
+    pub close_1002_total: u64,
+    pub close_1007_total: u64,
+    pub close_1008_total: u64,
+    pub close_1009_total: u64,
+    // Cumulative histogram buckets: <=100us, <=500us, <=1ms, <=5ms, <=20ms, +Inf
+    pub rtt_buckets: [u64; 6],
+    pub rtt_sum_us: u64,
+}
+
+/// Cache-line aligned wrapper (128B) eliminating false sharing across reactor cores.
+pub fn new_padded_metrics(shard_id: u32) -> std.sync.CachePadded<ShardMetrics> {
+    std.sync.CachePadded { value: ShardMetrics.new(shard_id) }
+}
+
+pub fn ShardMetrics.new(shard_id: u32) -> ShardMetrics {
+    ShardMetrics {
+        shard_id,
+        active_connections: 0u64,
+        active_rooms: 0u64,
+        total_handshakes_ok: 0u64,
+        total_handshakes_rejected: 0u64,
+        load_shed_total: 0u64,
+        frames_in_total: 0u64,
+        frames_out_total: 0u64,
+        bytes_in_total: 0u64,
+        bytes_out_total: 0u64,
+        rate_limited_total: 0u64,
+        auth_denied_total: 0u64,
+        slow_disconnects_total: 0u64,
+        protocol_errors_total: 0u64,
+        pubsub_fanout_deliveries: 0u64,
+        tx_queue_bytes: 0u64,
+        event_loop_lag_us: 0u64,
+        close_1000_total: 0u64,
+        close_1001_total: 0u64,
+        close_1002_total: 0u64,
+        close_1007_total: 0u64,
+        close_1008_total: 0u64,
+        close_1009_total: 0u64,
+        rtt_buckets: [0u64; 6],
+        rtt_sum_us: 0u64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ShardMetrics.observe_rtt_us(mut m: ShardMetrics, us: u64) {
+    if us <= 100u64 { m.rtt_buckets[0u64] = m.rtt_buckets[0u64] + 1u64 }
+    if us <= 500u64 { m.rtt_buckets[1u64] = m.rtt_buckets[1u64] + 1u64 }
+    if us <= 1000u64 { m.rtt_buckets[2u64] = m.rtt_buckets[2u64] + 1u64 }
+    if us <= 5000u64 { m.rtt_buckets[3u64] = m.rtt_buckets[3u64] + 1u64 }
+    if us <= 20000u64 { m.rtt_buckets[4u64] = m.rtt_buckets[4u64] + 1u64 }
+    m.rtt_buckets[5u64] = m.rtt_buckets[5u64] + 1u64
+    m.rtt_sum_us = m.rtt_sum_us + us
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ShardMetrics.record_close(mut m: ShardMetrics, code: CloseCode) {
+    match code {
+        .NormalClosure => { m.close_1000_total = m.close_1000_total + 1u64 }
+        .GoingAway => { m.close_1001_total = m.close_1001_total + 1u64 }
+        .ProtocolError => { m.close_1002_total = m.close_1002_total + 1u64 }
+        .InvalidPayloadData => { m.close_1007_total = m.close_1007_total + 1u64 }
+        .PolicyViolation => { m.close_1008_total = m.close_1008_total + 1u64 }
+        .MessageTooBig => { m.close_1009_total = m.close_1009_total + 1u64 }
+        .UnsupportedData | .MandatoryExtension | .InternalError | .AppDefined { .. } => {}
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub struct RegistrySnapshot {
+    pub active_connections: u64,
+    pub active_rooms: u64,
+    pub handshakes_ok: u64,
+    pub handshakes_rejected: u64,
+    pub load_shed: u64,
+    pub frames_in: u64,
+    pub frames_out: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub rate_limited: u64,
+    pub auth_denied: u64,
+    pub slow_disconnects: u64,
+    pub protocol_errors: u64,
+    pub fanout_deliveries: u64,
+    pub tx_queue_bytes: u64,
+    pub max_event_loop_lag_us: u64,
+    pub close_1000: u64,
+    pub close_1001: u64,
+    pub close_1002: u64,
+    pub close_1007: u64,
+    pub close_1008: u64,
+    pub close_1009: u64,
+    pub rtt_buckets: [u64; 6],
+    pub rtt_sum_us: u64,
+}
+
+pub fn RegistrySnapshot.aggregate(shards: [ShardMetrics]) -> RegistrySnapshot {
+    let s = RegistrySnapshot {
+        active_connections: 0u64,
+        active_rooms: 0u64,
+        handshakes_ok: 0u64,
+        handshakes_rejected: 0u64,
+        load_shed: 0u64,
+        frames_in: 0u64,
+        frames_out: 0u64,
+        bytes_in: 0u64,
+        bytes_out: 0u64,
+        rate_limited: 0u64,
+        auth_denied: 0u64,
+        slow_disconnects: 0u64,
+        protocol_errors: 0u64,
+        fanout_deliveries: 0u64,
+        tx_queue_bytes: 0u64,
+        max_event_loop_lag_us: 0u64,
+        close_1000: 0u64,
+        close_1001: 0u64,
+        close_1002: 0u64,
+        close_1007: 0u64,
+        close_1008: 0u64,
+        close_1009: 0u64,
+        rtt_buckets: [0u64; 6],
+        rtt_sum_us: 0u64,
+    }
+    for i in 0u64..shards.len() {
+        let m = shards[i]
+        s.active_connections = s.active_connections + m.active_connections
+        s.active_rooms = s.active_rooms + m.active_rooms
+        s.handshakes_ok = s.handshakes_ok + m.total_handshakes_ok
+        s.handshakes_rejected = s.handshakes_rejected + m.total_handshakes_rejected
+        s.load_shed = s.load_shed + m.load_shed_total
+        s.frames_in = s.frames_in + m.frames_in_total
+        s.frames_out = s.frames_out + m.frames_out_total
+        s.bytes_in = s.bytes_in + m.bytes_in_total
+        s.bytes_out = s.bytes_out + m.bytes_out_total
+        s.rate_limited = s.rate_limited + m.rate_limited_total
+        s.auth_denied = s.auth_denied + m.auth_denied_total
+        s.slow_disconnects = s.slow_disconnects + m.slow_disconnects_total
+        s.protocol_errors = s.protocol_errors + m.protocol_errors_total
+        s.fanout_deliveries = s.fanout_deliveries + m.pubsub_fanout_deliveries
+        s.tx_queue_bytes = s.tx_queue_bytes + m.tx_queue_bytes
+        if m.event_loop_lag_us > s.max_event_loop_lag_us {
+            s.max_event_loop_lag_us = m.event_loop_lag_us
+        }
+        s.close_1000 = s.close_1000 + m.close_1000_total
+        s.close_1001 = s.close_1001 + m.close_1001_total
+        s.close_1002 = s.close_1002 + m.close_1002_total
+        s.close_1007 = s.close_1007 + m.close_1007_total
+        s.close_1008 = s.close_1008 + m.close_1008_total
+        s.close_1009 = s.close_1009 + m.close_1009_total
+        for b in 0u64..6u64 {
+            s.rtt_buckets[b] = s.rtt_buckets[b] + m.rtt_buckets[b]
+        }
+        s.rtt_sum_us = s.rtt_sum_us + m.rtt_sum_us
+    }
+    s
+}
+
+/// Render Prometheus exposition format (text/plain; version=0.0.4) with full histograms.
+pub fn render_prometheus(snap: RegistrySnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_str("# HELP bloodws_connections_active Active WebSocket connections across all shards.\n")
+    out.push_str("# TYPE bloodws_connections_active gauge\n")
+    out.push_str("bloodws_connections_active ")
+    out.push_u64(snap.active_connections)
+    out.push_str("\n# TYPE bloodws_rooms_active gauge\nbloodws_rooms_active ")
+    out.push_u64(snap.active_rooms)
+    out.push_str("\n# TYPE bloodws_handshakes_total counter\nbloodws_handshakes_total{result=\"ok\"} ")
+    out.push_u64(snap.handshakes_ok)
+    out.push_str("\nbloodws_handshakes_total{result=\"rejected\"} ")
+    out.push_u64(snap.handshakes_rejected)
+    out.push_str("\nbloodws_handshakes_total{result=\"load_shed\"} ")
+    out.push_u64(snap.load_shed)
+    out.push_str("\n# TYPE bloodws_frames_in_total counter\nbloodws_frames_in_total ")
+    out.push_u64(snap.frames_in)
+    out.push_str("\n# TYPE bloodws_frames_out_total counter\nbloodws_frames_out_total ")
+    out.push_u64(snap.frames_out)
+    out.push_str("\n# TYPE bloodws_bytes_in_total counter\nbloodws_bytes_in_total ")
+    out.push_u64(snap.bytes_in)
+    out.push_str("\n# TYPE bloodws_bytes_out_total counter\nbloodws_bytes_out_total ")
+    out.push_u64(snap.bytes_out)
+    out.push_str("\n# TYPE bloodws_tx_queue_bytes gauge\nbloodws_tx_queue_bytes ")
+    out.push_u64(snap.tx_queue_bytes)
+    out.push_str("\n# TYPE bloodws_event_loop_lag_us gauge\nbloodws_event_loop_lag_us ")
+    out.push_u64(snap.max_event_loop_lag_us)
+    out.push_str("\n# TYPE bloodws_rate_limited_total counter\nbloodws_rate_limited_total ")
+    out.push_u64(snap.rate_limited)
+    out.push_str("\n# TYPE bloodws_slow_disconnects_total counter\nbloodws_slow_disconnects_total ")
+    out.push_u64(snap.slow_disconnects)
+    out.push_str("\n# TYPE bloodws_protocol_errors_total counter\nbloodws_protocol_errors_total ")
+    out.push_u64(snap.protocol_errors)
+    out.push_str("\n# TYPE bloodws_close_codes_total counter\nbloodws_close_codes_total{code=\"1000\"} ")
+    out.push_u64(snap.close_1000)
+    out.push_str("\nbloodws_close_codes_total{code=\"1001\"} ")
+    out.push_u64(snap.close_1001)
+    out.push_str("\nbloodws_close_codes_total{code=\"1002\"} ")
+    out.push_u64(snap.close_1002)
+    out.push_str("\nbloodws_close_codes_total{code=\"1007\"} ")
+    out.push_u64(snap.close_1007)
+    out.push_str("\nbloodws_close_codes_total{code=\"1008\"} ")
+    out.push_u64(snap.close_1008)
+    out.push_str("\nbloodws_close_codes_total{code=\"1009\"} ")
+    out.push_u64(snap.close_1009)
+    out.push_str("\n# TYPE bloodws_rtt_us histogram\nbloodws_rtt_us_bucket{le=\"100\"} ")
+    out.push_u64(snap.rtt_buckets[0u64])
+    out.push_str("\nbloodws_rtt_us_bucket{le=\"500\"} ")
+    out.push_u64(snap.rtt_buckets[1u64])
+    out.push_str("\nbloodws_rtt_us_bucket{le=\"1000\"} ")
+    out.push_u64(snap.rtt_buckets[2u64])
+    out.push_str("\nbloodws_rtt_us_bucket{le=\"5000\"} ")
+    out.push_u64(snap.rtt_buckets[3u64])
+    out.push_str("\nbloodws_rtt_us_bucket{le=\"20000\"} ")
+    out.push_u64(snap.rtt_buckets[4u64])
+    out.push_str("\nbloodws_rtt_us_bucket{le=\"+Inf\"} ")
+    out.push_u64(snap.rtt_buckets[5u64])
+    out.push_str("\nbloodws_rtt_us_sum ")
+    out.push_u64(snap.rtt_sum_us)
+    out.push_str("\nbloodws_rtt_us_count ")
+    out.push_u64(snap.rtt_buckets[5u64])
+    out.push_str("\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "# error: invalid utf8 in metrics buffer\n" }
+}

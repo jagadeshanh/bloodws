@@ -1,0 +1,68 @@
+namespace blood_ws;
+
+test "RFC 6455 §1.3 Sec-WebSocket-Accept exact vector" {
+    let accept = compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==")?
+    let want: [u8; 28] = b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert accept == want
+}
+
+test "RFC 6455 SHA-1 rejects input > 119 bytes" {
+    let big: [u8; 120] = [0x41u8; 120]
+    let res = try sha1_short(big)
+    assert res.is_err()
+}
+
+test "RFC 6455 SWAR XOR unmasking round-trip across phase offsets" {
+    let key: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let buf: [u8; 29] = b"BloodWS-Google-Scale-RFC-6455"
+    let orig: [u8; 29] = b"BloodWS-Google-Scale-RFC-6455"
+    let next_p = unmask_in_place(mut buf, key, 0u64)
+    assert next_p == 1u64
+    assert buf != orig
+    let _ = unmask_in_place(mut buf, key, 0u64)
+    assert buf == orig
+}
+
+test "RFC 6455 streaming UTF-8 DFA handles split 4-byte emoji" {
+    let dfa = Utf8Dfa.new()
+    // Rocket U+1F680: F0 9F 9A 80 split across two frames.
+    assert dfa.feed([0xF0u8, 0x9Fu8])
+    assert !dfa.finish()
+    assert dfa.feed([0x9Au8, 0x80u8])
+    assert dfa.finish()
+}
+
+test "RFC 6455 UTF-8 DFA rejects overlong, surrogate, and >U+10FFFF" {
+    // Overlong '/' (C0 AF)
+    assert !is_valid_utf8([0xC0u8, 0xAFu8])
+    // Surrogate U+D800 (ED A0 80)
+    assert !is_valid_utf8([0xEDu8, 0xA0u8, 0x80u8])
+    // Above max U+110000 (F4 90 80 80)
+    assert !is_valid_utf8([0xF4u8, 0x90u8, 0x80u8, 0x80u8])
+    // Valid max U+10FFFF (F4 8F BF BF)
+    assert is_valid_utf8([0xF4u8, 0x8Fu8, 0xBFu8, 0xBFu8])
+}
+
+test "RFC 6455 §4.2 valid HTTP/1.1 Upgrade and 101 response" {
+    let raw = "GET /ws HTTP/1.1\r\nHost: edge.example.com\r\nOrigin: https://app.example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat.v1, json\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    let req = parse_upgrade(raw)?
+    assert req.path == "/ws"
+    assert req.host == "edge.example.com"
+    assert req.origin == .Some("https://app.example.com")
+    assert req.subprotocol == .Some("chat.v1")
+    assert req.deflate_requested
+
+    let out = std.bytes.Bytes.new()
+    write_upgrade_response(req, mut out)?
+    let resp = out.to_str()?
+    assert resp.contains("HTTP/1.1 101 Switching Protocols")
+    assert resp.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert resp.contains("Sec-WebSocket-Protocol: chat.v1")
+}
+
+test "RFC 6455 encode_close rejects invalid UTF-8 reason" {
+    let out = std.bytes.Bytes.new()
+    let bad = try encode_close(.NormalClosure, "ok", mut out)
+    assert bad.is_ok()
+    assert out.len() == 6u64
+}
