@@ -15,6 +15,10 @@
   };
 
   $('handleInput').value = state.handle;
+  if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+    const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    $('wsUrl').value = `${wsProto}//${window.location.host}/ws`;
+  }
 
   // --- Tabs ---
   document.querySelectorAll('.tab').forEach((btn) => {
@@ -110,10 +114,14 @@
       state.joinedRooms.add(msg.room);
       state.activeRoom = msg.room;
       renderRooms();
+      if (Array.isArray(msg.members)) {
+        renderPresence(msg.members.map((m) => m.subject));
+      }
     } else if (msg.type === 'left') {
       state.joinedRooms.delete(msg.room);
       if (state.activeRoom === msg.room) {
         state.activeRoom = [...state.joinedRooms][0] || null;
+        if (!state.activeRoom) renderPresence([]);
       }
       renderRooms();
     } else if (msg.type === 'presence') {
@@ -141,7 +149,7 @@
       const payload = typeof msg.data === 'string' ? msg.data : JSON.stringify(msg.data);
       appendFeed('dmLog', `DM from ${msg.from} -> you · ${timeNow()}`, payload, 'dm');
     } else if (msg.type === 'dm_sent') {
-      appendFeed('dmLog', `Delivered to ${msg.to} · ${timeNow()}`, 'Private 1-to-1 message delivered.', 'sys');
+      appendFeed('dmLog', `Sent to ${msg.to} · ${timeNow()}`, 'Private 1-to-1 message dispatched to peer.', 'sys');
     } else if (msg.type === 'users' && Array.isArray(msg.users)) {
       state.onlineUsers = new Set(msg.users.map((u) => u.subject));
       renderUsers();
@@ -152,7 +160,11 @@
       state.subscriptions.delete(msg.pattern);
       renderSubs();
     } else if (msg.type === 'error') {
-      appendFeed('chatLog', `ERROR · ${timeNow()}`, `${msg.code}${msg.to ? ` (${msg.to})` : ''}`, 'sys');
+      const detail = `${msg.code}${msg.to ? ` (${msg.to})` : ''}`;
+      appendFeed('chatLog', `ERROR · ${timeNow()}`, detail, 'sys');
+      if (msg.to || msg.code === 'DeliveryFailed' || msg.code === 'UserNotFound') {
+        appendFeed('dmLog', `ERROR · ${timeNow()}`, detail, 'sys');
+      }
     }
   }
 
@@ -195,8 +207,20 @@
     }
   }
 
+  function resetSessionState() {
+    state.activeRoom = null;
+    state.joinedRooms.clear();
+    state.subscriptions.clear();
+    state.onlineUsers.clear();
+    renderRooms();
+    renderPresence([]);
+    renderUsers();
+    renderSubs();
+  }
+
   // --- Connect / Disconnect ---
   function connect() {
+    resetSessionState();
     state.mode = $('transportMode').value;
     state.handle = $('handleInput').value.trim() || state.handle;
 
@@ -271,6 +295,7 @@
       state.bc.close();
       state.bc = null;
     }
+    resetSessionState();
     setStatus('closed');
     logWire('SYS', 'Disconnected.');
   }

@@ -82,6 +82,7 @@ pub struct ConnSlot {
     pub write_armed: bool,
     pub connected_at_ms: u64,
     pub last_activity_ms: u64,
+    pub last_ping_ms: u64,
     pub frames_in: u64,
     pub frames_out: u64,
 }
@@ -108,6 +109,7 @@ pub fn ConnSlot.new(
         write_armed: false,
         connected_at_ms: now_ms,
         last_activity_ms: now_ms,
+        last_ping_ms: now_ms,
         frames_in: 0u64,
         frames_out: 0u64,
     }
@@ -355,11 +357,13 @@ priv fn send_raw(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.
 pub struct LiveWsServer {
     pub cfg: ServerConfig,
     pub sec: SecurityPolicy,
+    pub bp: BackpressureConfig,
     pub admission: AdmissionGuard,
     pub conns: Map<i32, ConnSlot>,
     pub subjects: Map<i32, str>,
     pub hub: PubSubHub,
     pub metrics: ShardMetrics,
+    pub last_sweep_ms: u64,
 }
 
 priv fn flush_slot(mut poll: std.sys.Poller, fd: i32, mut slot: ConnSlot) -> bool needs { std.sys.Poll, std.sys.Net } {
@@ -379,29 +383,50 @@ priv fn flush_slot(mut poll: std.sys.Poller, fd: i32, mut slot: ConnSlot) -> boo
     watch_client(mut poll, fd, interest)
 }
 
+/// Deliver an encoded frame to a peer socket while enforcing `BackpressureConfig` TX bounds.
+/// Returns `true` only when the peer is `.Open` and the frame was accepted without overflow/failure.
 priv fn deliver_to_peer(
     mut s: LiveWsServer,
     mut poll: std.sys.Poller,
     target_fd: i32,
     wire: [u8],
-) needs { std.sys.Poll, std.sys.Net } {
-    let .Some(peer) = s.conns.remove(target_fd) else { return }
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let .Some(peer) = s.conns.remove(target_fd) else { return false }
     let p = peer
-    if p.state is .Open {
-        p.tx.push_bytes(wire)
-        p.frames_out = p.frames_out + 1u64
-        s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
-        s.metrics.bytes_out_total = s.metrics.bytes_out_total + wire.len()
-        if flush_slot(mut poll, target_fd, mut p) {
-            s.conns.insert(target_fd, move p)
-        } else {
-            let _ = s.hub.cleanup_connection(target_fd.to_u64())
-            let _ = s.subjects.remove(target_fd)
-            std.sys.Poll.deregister(mut poll, target_fd) ?? ()
-            close_raw_fd(target_fd)
-        }
-    } else {
+    if !(p.state is .Open) {
         s.conns.insert(target_fd, move p)
+        return false
+    }
+
+    // Enforce bounded TX backpressure before appending to peer's outbox.
+    if s.bp.max_queue_bytes > 0u64 && p.tx_pending() + wire.len() > s.bp.max_queue_bytes {
+        s.metrics.slow_disconnects_total = s.metrics.slow_disconnects_total + 1u64
+        p.queue_close(.PolicyViolation, "slow consumer", mut s.metrics)
+        let _ = flush_slot(mut poll, target_fd, mut p)
+        let _ = s.hub.cleanup_connection(target_fd.to_u64())
+        let _ = s.subjects.remove(target_fd)
+        std.sys.Poll.deregister(mut poll, target_fd) ?? ()
+        close_raw_fd(target_fd)
+        s.metrics.active_connections = s.conns.len()
+        s.admission.active_conns = s.conns.len()
+        return false
+    }
+
+    p.tx.push_bytes(wire)
+    p.frames_out = p.frames_out + 1u64
+    s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
+    s.metrics.bytes_out_total = s.metrics.bytes_out_total + wire.len()
+    if flush_slot(mut poll, target_fd, mut p) {
+        s.conns.insert(target_fd, move p)
+        true
+    } else {
+        let _ = s.hub.cleanup_connection(target_fd.to_u64())
+        let _ = s.subjects.remove(target_fd)
+        std.sys.Poll.deregister(mut poll, target_fd) ?? ()
+        close_raw_fd(target_fd)
+        s.metrics.active_connections = s.conns.len()
+        s.admission.active_conns = s.conns.len()
+        false
     }
 }
 
@@ -427,20 +452,33 @@ priv fn dispatch_text_payload(
             if outcome.new_subject is .Some(ns) {
                 s.subjects.insert(fd, ns)
             }
+            let delivered_count: u64 = 0u64
             if outcome.broadcast_json is .Some(bjson) {
                 let shared = SharedPayload.encode_once(.Text, bjson, now_ms)
                 let wire_bytes: [u8] = shared.wire_bytes
                 for target_cid in outcome.recipients {
                     if target_cid == fd.to_u64() {
-                        slot.tx.push_bytes(wire_bytes)
-                        slot.frames_out = slot.frames_out + 1u64
-                        s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
+                        if s.bp.max_queue_bytes == 0u64 || slot.tx_pending() + wire_bytes.len() <= s.bp.max_queue_bytes {
+                            slot.tx.push_bytes(wire_bytes)
+                            slot.frames_out = slot.frames_out + 1u64
+                            s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
+                            delivered_count = delivered_count + 1u64
+                        }
                     } else {
-                        deliver_to_peer(mut s, mut poll, target_cid.to_i32(), wire_bytes)
+                        if deliver_to_peer(mut s, mut poll, target_cid.to_i32(), wire_bytes) {
+                            delivered_count = delivered_count + 1u64
+                        }
                     }
                 }
             }
-            encode_server_frame(.Text, true, outcome.reply_json, mut slot.tx)
+            if outcome.is_direct && delivered_count == 0u64 {
+                let target_name = outcome.direct_target ?? ""
+                let safe_t = escape_json(target_name)
+                let err_json = "{\"type\":\"error\",\"code\":\"DeliveryFailed\",\"to\":\"${safe_t}\"}"
+                encode_server_frame(.Text, true, err_json, mut slot.tx)
+            } else {
+                encode_server_frame(.Text, true, outcome.reply_json, mut slot.tx)
+            }
             slot.frames_out = slot.frames_out + 1u64
             s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
         }
@@ -470,6 +508,22 @@ priv fn accept_ws_clients(
             .None => break,
             .Some(client) => {
                 let fd = std.os.into_raw(move client)
+                // Enforce AdmissionGuard BEFORE allocating ConnSlot or buffers (zero-alloc shedding).
+                s.admission.active_conns = s.conns.len()
+                let admit_ok = try {
+                    s.admission.check_upgrade()?
+                    true
+                } catch {
+                    _e => false,
+                }
+                if !admit_ok {
+                    s.metrics.load_shed_total = s.metrics.load_shed_total + 1u64
+                    let shed = std.bytes.Bytes.with_capacity(128u64)
+                    write_load_shed_response(mut shed, 5u64)
+                    let _ = send_raw(fd, shed, 0u64)
+                    close_raw_fd(fd)
+                    continue
+                }
                 if watch_client(mut poll, fd, std.sys.Interest.of(.Readable)) {
                     let slot = ConnSlot.new(
                         fd.to_u64(),
@@ -494,6 +548,190 @@ priv fn accept_ws_clients(
     }
 }
 
+/// Periodic sweep enforcing handshake deadlines, idle timeouts, and RFC 6455 Ping heartbeats.
+priv fn sweep_timeouts(
+    mut s: LiveWsServer,
+    mut poll: std.sys.Poller,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    if elapsed_ms(now_ms, s.last_sweep_ms) < 1000u64 {
+        return
+    }
+    s.last_sweep_ms = now_ms
+
+    let fds = Vec.new<i32>()
+    s.conns.for_each { fd, _slot =>
+        fds.push(fd)
+    }
+
+    for fd in fds {
+        let .Some(held) = s.conns.remove(fd) else { continue }
+        let slot = held
+        let keep: bool = true
+
+        if slot.state is .Handshaking {
+            if s.cfg.handshake_timeout_ms > 0u64 && elapsed_ms(now_ms, slot.connected_at_ms) > s.cfg.handshake_timeout_ms {
+                s.metrics.total_handshakes_rejected = s.metrics.total_handshakes_rejected + 1u64
+                slot.tx.push_str("HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n")
+                let _ = flush_slot(mut poll, fd, mut slot)
+                keep = false
+            }
+        } else if slot.state is .Open {
+            if s.cfg.idle_timeout_ms > 0u64 && elapsed_ms(now_ms, slot.last_activity_ms) > s.cfg.idle_timeout_ms {
+                slot.queue_close(.GoingAway, "idle timeout", mut s.metrics)
+                let _ = flush_slot(mut poll, fd, mut slot)
+                keep = false
+            } else if s.cfg.ping_interval_ms > 0u64 && elapsed_ms(now_ms, slot.last_ping_ms) >= s.cfg.ping_interval_ms {
+                slot.last_ping_ms = now_ms
+                encode_server_frame(.Ping, true, "hb", mut slot.tx)
+                slot.frames_out = slot.frames_out + 1u64
+                s.metrics.frames_out_total = s.metrics.frames_out_total + 1u64
+                keep = flush_slot(mut poll, fd, mut slot)
+            }
+        }
+
+        if keep {
+            s.conns.insert(fd, move slot)
+        } else {
+            let _ = s.subjects.remove(fd)
+            let _ = s.hub.cleanup_connection(fd.to_u64())
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            close_raw_fd(fd)
+        }
+    }
+    s.metrics.active_connections = s.conns.len()
+    s.admission.active_conns = s.conns.len()
+}
+
+/// Parse a plain HTTP/1.1 GET request path (when no `Upgrade: websocket` header is present).
+priv fn parse_plain_http_get_path(buf: [u8]) -> Option<str> {
+    if buf.len() < 16u64 {
+        return .None
+    }
+    // Must have complete HTTP header terminator `\r\n\r\n`
+    let has_end: bool = false
+    let limit: u64 = buf.len() - 3u64
+    for i in 0u64..limit {
+        if buf[i] == 0x0Du8 && buf[i + 1u64] == 0x0Au8 && buf[i + 2u64] == 0x0Du8 && buf[i + 3u64] == 0x0Au8 {
+            has_end = true
+            break
+        }
+    }
+    if !has_end {
+        return .None
+    }
+    // Check "GET "
+    if buf[0u64] != 0x47u8 || buf[1u64] != 0x45u8 || buf[2u64] != 0x54u8 || buf[3u64] != 0x20u8 {
+        return .None
+    }
+    let sp2: u64 = 4u64
+    while sp2 < buf.len() && buf[sp2] != 0x20u8 && buf[sp2] != 0x0Du8 {
+        sp2 = sp2 + 1u64
+    }
+    if sp2 == 4u64 {
+        return .None
+    }
+    let raw_path = std.text.from_utf8_lossy(buf[4u64..sp2])
+    let path_ok = try {
+        validate_handshake_path(raw_path)?
+        true
+    } catch {
+        _e => false,
+    }
+    if !path_ok {
+        return .None
+    }
+    .Some(raw_path)
+}
+
+/// Read an allowlisted static client asset from `../client/<file>` or `client/<file>`.
+priv fn read_client_asset(file: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let p1 = "../client/${file}"
+    match try std.sys.Fs.read(p1) {
+        .Ok(bytes) => return .Some(move bytes),
+        .Err(_) => {}
+    }
+    let p2 = "client/${file}"
+    match try std.sys.Fs.read(p2) {
+        .Ok(bytes) => .Some(move bytes),
+        .Err(_) => .None,
+    }
+}
+
+priv fn write_http_response(mut out: std.bytes.Bytes, status: str, content_type: str, body: [u8]) {
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+}
+
+/// Serve allowlisted static browser client files + /healthz, /readyz, /metrics directly from Blood.
+priv fn try_serve_static_http(
+    s: LiveWsServer,
+    raw_path: str,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    let path = match try raw_path.split_once("?") {
+        .Ok(pair) => pair.before,
+        .Err(_) => raw_path,
+    }
+
+    if path == "/" || path == "/index.html" {
+        match read_client_asset("index.html") {
+            .Some(bytes) => {
+                write_http_response(mut out, "200 OK", "text/html; charset=utf-8", bytes)
+                return true
+            }
+            .None => {
+                write_http_response(mut out, "404 Not Found", "text/plain; charset=utf-8", "client/index.html not found\n")
+                return true
+            }
+        }
+    } else if path == "/style.css" {
+        match read_client_asset("style.css") {
+            .Some(bytes) => {
+                write_http_response(mut out, "200 OK", "text/css; charset=utf-8", bytes)
+                return true
+            }
+            .None => {
+                write_http_response(mut out, "404 Not Found", "text/plain; charset=utf-8", "style.css not found\n")
+                return true
+            }
+        }
+    } else if path == "/app.js" {
+        match read_client_asset("app.js") {
+            .Some(bytes) => {
+                write_http_response(mut out, "200 OK", "application/javascript; charset=utf-8", bytes)
+                return true
+            }
+            .None => {
+                write_http_response(mut out, "404 Not Found", "text/plain; charset=utf-8", "app.js not found\n")
+                return true
+            }
+        }
+    } else if path == "/healthz" {
+        write_http_response(mut out, "200 OK", "application/json", "{\"status\":\"ok\"}\n")
+        return true
+    } else if path == "/readyz" {
+        if s.admission.draining {
+            write_http_response(mut out, "503 Service Unavailable", "application/json", "{\"status\":\"draining\"}\n")
+        } else {
+            write_http_response(mut out, "200 OK", "application/json", "{\"status\":\"ready\"}\n")
+        }
+        return true
+    } else if path == "/metrics" {
+        let snap = RegistrySnapshot.aggregate([s.metrics])
+        let prom = render_prometheus(snap)
+        write_http_response(mut out, "200 OK", "text/plain; version=0.0.4; charset=utf-8", prom)
+        return true
+    }
+    false
+}
+
 priv fn handle_ws_client(
     mut s: LiveWsServer,
     mut poll: std.sys.Poller,
@@ -501,7 +739,7 @@ priv fn handle_ws_client(
     writable: bool,
     dead: bool,
     now_ms: u64,
-) needs { std.sys.Poll, std.sys.Net } {
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     if !s.conns.contains(fd) {
         return
     }
@@ -526,17 +764,7 @@ priv fn handle_ws_client(
             .Moved { n: _ } => {
                 let alive: bool = true
                 if slot.state is .Handshaking {
-                    let admit_ok = try {
-                        s.admission.check_upgrade()?
-                        true
-                    } catch {
-                        _e => false,
-                    }
-                    if !admit_ok {
-                        s.metrics.load_shed_total = s.metrics.load_shed_total + 1u64
-                        write_load_shed_response(mut slot.tx, 5u64)
-                        slot.state = .Closing
-                    } else if slot.rx.len() > MAX_HANDSHAKE_BYTES {
+                    if slot.rx.len() > MAX_HANDSHAKE_BYTES {
                         s.metrics.total_handshakes_rejected = s.metrics.total_handshakes_rejected + 1u64
                         slot.tx.push_str("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n")
                         slot.state = .Closing
@@ -602,6 +830,17 @@ priv fn handle_ws_client(
                             .Err(.UnsupportedVersion { value: _ }) => {
                                 s.metrics.total_handshakes_rejected = s.metrics.total_handshakes_rejected + 1u64
                                 slot.tx.push_str("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n")
+                                slot.state = .Closing
+                            }
+                            .Err(.MissingUpgradeHeader) => {
+                                // Plain HTTP GET (not a WebSocket upgrade): serve allowlisted UI & ops endpoints.
+                                let served = match parse_plain_http_get_path(rx_view) {
+                                    .Some(p) => try_serve_static_http(s, p, mut slot.tx),
+                                    .None => false,
+                                }
+                                if !served {
+                                    slot.tx.push_str("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                                }
                                 slot.state = .Closing
                             }
                             .Err(_) => {
@@ -735,8 +974,8 @@ priv fn handle_ws_client(
     s.admission.active_conns = s.conns.len()
 }
 
-/// Bind `0.0.0.0:port` and run the live non-blocking kqueue/epoll RFC 6455 WebSocket server.
-pub fn serve_ws(cfg: ServerConfig, move sec: SecurityPolicy) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+/// Bind `0.0.0.0:port` and run the live non-blocking kqueue/epoll RFC 6455 WebSocket + static UI server.
+pub fn serve_ws(cfg: ServerConfig, move sec: SecurityPolicy) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let listener = bind_shard_listener(cfg)?
     let nb_err: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -769,20 +1008,23 @@ pub fn serve_ws(cfg: ServerConfig, move sec: SecurityPolicy) needs { std.sys.Pol
 
     let hub = PubSubHub.new(4096u64, 1024u64, 64u64)?
     let admission = AdmissionGuard.new(cfg.max_conns, cfg.max_event_loop_lag_us, sec.max_memory_bytes)
+    let start_ms: u64 = std.sys.Clock.now() / 1000000u64
     let s = LiveWsServer {
         cfg,
         sec,
+        bp: BackpressureConfig.realtime_default(),
         admission,
         conns: Map.new(),
         subjects: Map.new(),
         hub,
         metrics: ShardMetrics.new(0u32),
+        last_sweep_ms: start_ms,
     }
 
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
         let failed: Option<std.sys.IoError> = try {
-            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(1000000000u64))?
             let now_ms: u64 = std.sys.Clock.now() / 1000000u64
             for i in 0u64..ready.len() {
                 let ev = ready[i]
@@ -799,6 +1041,7 @@ pub fn serve_ws(cfg: ServerConfig, move sec: SecurityPolicy) needs { std.sys.Pol
                     )
                 }
             }
+            sweep_timeouts(mut s, mut poll, now_ms)
             .None
         } catch {
             err => .Some(err),

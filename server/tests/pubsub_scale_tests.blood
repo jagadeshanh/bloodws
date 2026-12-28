@@ -44,26 +44,68 @@ test "Protocol dispatcher handles chat rooms, private 1-to-1 DM, and wildcard Pu
     let _ = dispatch_command(mut hub, 2u64, "bob", .Identify { name: "bob" }, 101u64)
     let _ = dispatch_command(mut hub, 3u64, "charlie", .Identify { name: "charlie" }, 102u64)
 
-    // Chat room join + broadcast
+    // Chat room join + broadcast (presence includes members array)
     let j1 = dispatch_command(mut hub, 1u64, "alice", .Join { room: "room.lobby" }, 103u64)
     assert j1.recipients.len() == 1u64
+    assert j1.reply_json.contains("\"members\":[")
     let j2 = dispatch_command(mut hub, 2u64, "bob", .Join { room: "room.lobby" }, 104u64)
     assert j2.recipients.len() == 2u64
+    let .Some(pres) = j2.broadcast_json else { assert false; return }
+    assert pres.contains("\"members\":[")
+    assert pres.contains("alice")
+    assert pres.contains("bob")
 
     // Private 1-to-1 DM delivers ONLY to Bob (conn 2), never Charlie (conn 3)
-    let dm = dispatch_command(mut hub, 1u64, "alice", .DirectMessage { to: "bob", message: "hello bob" }, 105u64)
+    let dm = dispatch_command(
+        mut hub,
+        1u64,
+        "alice",
+        .DirectMessage { to: "bob", message: JsonVal { raw: "hello bob", is_string: true } },
+        105u64,
+    )
+    assert dm.is_direct
     assert dm.recipients.len() == 1u64
     assert dm.recipients[0u64] == 2u64
 
-    // Wildcard Pub/Sub + unsubscribe
+    // Wildcard Pub/Sub + unsubscribe + structured JSON object preservation
     let _ = dispatch_command(mut hub, 3u64, "charlie", .Subscribe { pattern: "orders.>" }, 106u64)
-    let pub1 = dispatch_command(mut hub, 1u64, "alice", .Publish { channel: "orders.eu.created", data: "ok" }, 107u64)
+    let parsed_pub = parse_command_json("{\"op\":\"publish\",\"channel\":\"orders.eu.created\",\"data\":{\"id\":42,\"ok\":true}}")
+    let .Some(pub_cmd) = parsed_pub else { assert false; return }
+    let pub1 = dispatch_command(mut hub, 1u64, "alice", pub_cmd, 107u64)
     assert pub1.recipients.len() == 1u64
     assert pub1.recipients[0u64] == 3u64
+    let .Some(pub_wire) = pub1.broadcast_json else { assert false; return }
+    // Must preserve JSON object verbatim without quoting it as a string
+    assert pub_wire.contains("\"data\":{\"id\":42,\"ok\":true}")
 
     let _ = dispatch_command(mut hub, 3u64, "charlie", .Unsubscribe { pattern: "orders.>" }, 108u64)
-    let pub2 = dispatch_command(mut hub, 1u64, "alice", .Publish { channel: "orders.eu.created", data: "ok" }, 109u64)
+    let pub2 = dispatch_command(
+        mut hub,
+        1u64,
+        "alice",
+        .Publish { channel: "orders.eu.created", data: JsonVal { raw: "ok", is_string: true } },
+        109u64,
+    )
     assert pub2.recipients.len() == 0u64
+}
+
+test "Duplicate username registration is rejected without clobbering existing owner" {
+    let hub = PubSubHub.with_key(100u64, 500u64, 16u64, test_sip_key())
+    hub.register_subject(1u64, "alice")?
+
+    // Conn 2 attempting to claim "alice" must fail with SubjectTaken
+    let dup = try hub.register_subject(2u64, "alice")
+    assert dup.is_err()
+    assert hub.resolve_direct("alice") == .Some(1u64)
+
+    // Protocol dispatcher returns SubjectTaken error JSON
+    let res = dispatch_command(mut hub, 2u64, "conn-2", .Identify { name: "alice" }, 200u64)
+    assert res.reply_json.contains("SubjectTaken")
+    assert hub.resolve_direct("alice") == .Some(1u64)
+
+    // Conn 2 disconnecting must never remove Conn 1's "alice" registration
+    let _ = hub.cleanup_connection(2u64)
+    assert hub.resolve_direct("alice") == .Some(1u64)
 }
 
 test "Topic and path hygiene reject empty segments, non-terminal '>', traversal, and CRLF" {

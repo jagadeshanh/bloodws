@@ -3,7 +3,7 @@ namespace blood_ws;
 /// BloodWS v1.0.0 live RFC 6455 WebSocket server entry point (`blood run --release`).
 /// Listens on `0.0.0.0:$PORT` (default `9001`) using non-blocking kqueue/epoll (`std.sys.Poll`).
 /// Configure CSWSH Origin allowlist via `ALLOWED_ORIGINS` (comma-separated).
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     let cfg = ServerConfig.default()
     let port_text = std.sys.Env.var("PORT") ?? "9001"
     let parsed_port = try {
@@ -28,16 +28,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
                 }
             } else {
                 sec.allow_missing_origin = true
-                sec.allowed_origins.push("http://localhost:8080")
-                sec.allowed_origins.push("http://127.0.0.1:8080")
+                sec.allowed_origins.push("http://localhost:${cfg.port}")
+                sec.allowed_origins.push("http://127.0.0.1:${cfg.port}")
                 sec.allowed_origins.push("null")
             }
         }
         .None => {
-            // Local development default: allow CLI clients, localhost:8080, and file:// client/index.html.
+            // Local development default: allow CLI clients, same-port UI, and file:// client/index.html.
             sec.allow_missing_origin = true
-            sec.allowed_origins.push("http://localhost:8080")
-            sec.allowed_origins.push("http://127.0.0.1:8080")
+            sec.allowed_origins.push("http://localhost:${cfg.port}")
+            sec.allowed_origins.push("http://127.0.0.1:${cfg.port}")
             sec.allowed_origins.push("null")
         }
     }
@@ -47,8 +47,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
 
     let _ = try {
         std.sys.Stdio.write_out(library_banner())?
-        std.sys.Stdio.write_out("\nListening on ws://0.0.0.0:${cfg.port}/ws (SO_REUSEPORT=${cfg.reuse_port}, shards=${preset.total_shards}, drain=${plan.target_closes_per_sec}/s)\n")?
-        std.sys.Stdio.write_out("Open client/index.html in two browser tabs (or http://localhost:8080) and click Connect.\n")?
+        std.sys.Stdio.write_out("\nListening on http://127.0.0.1:${cfg.port}/  (WebSocket: ws://127.0.0.1:${cfg.port}/ws)\n")?
+        std.sys.Stdio.write_out("Open http://127.0.0.1:${cfg.port}/ in two browser tabs and click Connect.\n")?
     } catch {
         std.sys.IoError { .. } => return 1u8,
     }

@@ -129,7 +129,7 @@ blood run --release
 
 ### 2. Open the Browser Client in Two Tabs
 
-Open `client/index.html` directly in **two browser tabs** (or serve with `python3 -m http.server 8080 -d client`):
+BloodWS serves the browser client directly from the same Blood binary (zero Python, zero Node, zero build step). Open **`http://127.0.0.1:9001/`** in **two browser tabs** (or open `client/index.html` directly):
 
 - **Tab 1**: Set handle to `alice` → Click **Connect** → Join `#room.lobby`.
 - **Tab 2**: Set handle to `bob` → Click **Connect** → Join `#room.lobby`.

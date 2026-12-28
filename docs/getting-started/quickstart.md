@@ -13,7 +13,7 @@ The server binds `ws://0.0.0.0:9001/ws` using `SO_REUSEPORT` and strict RFC 6455
 
 ## Step 2: Open the Browser Client in Two Tabs
 
-No `npm`, bundler, or build step is required. Open `client/index.html` directly in **two browser tabs** (or serve it with `python3 -m http.server 8080 -d client`):
+No `npm`, Python, bundler, or build step is required — BloodWS serves `client/index.html`, `style.css`, and `app.js` directly on port `9001`. Open **`http://127.0.0.1:9001/`** in **two browser tabs**:
 
 1. **Tab 1**: Set your handle to `alice` and click **Connect**.
 2. **Tab 2**: Set your handle to `bob` and click **Connect**.

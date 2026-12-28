@@ -8,6 +8,7 @@ namespace blood_ws;
 @derive(Eq, Show, Copy)
 pub enum PubSubError {
     InvalidTopicName,
+    SubjectTaken,
     RoomFull { cap: u64 },
     TooManySubscriptions { cap: u64 },
     AlreadyMember,
@@ -294,12 +295,31 @@ pub fn PubSubHub.unsubscribe(mut h: PubSubHub, conn_id: u64, pattern: str) -> bo
 }
 
 /// Register a connection's subject/handle for 1-to-1 direct messaging (DM).
+/// Rejects duplicate handles already owned by another active connection (`SubjectTaken`).
 pub fn PubSubHub.register_subject(mut h: PubSubHub, conn_id: u64, subject: str) fails { PubSubError } {
     if !is_valid_topic(subject) {
         fail .InvalidTopicName
     }
+    match h.subjects.remove(subject) {
+        .Some(owner) => {
+            if owner != conn_id {
+                h.subjects.insert(subject.clone(), owner)
+                fail .SubjectTaken
+            }
+        }
+        .None => {}
+    }
     if h.conn_subject.remove(conn_id) is .Some(prev) {
-        let _ = h.subjects.remove(prev)
+        if prev != subject {
+            match h.subjects.remove(prev) {
+                .Some(prev_owner) => {
+                    if prev_owner != conn_id {
+                        h.subjects.insert(prev.clone(), prev_owner)
+                    }
+                }
+                .None => {}
+            }
+        }
     }
     h.subjects.insert(subject.clone(), conn_id)
     h.conn_subject.insert(conn_id, subject.clone())
@@ -321,7 +341,14 @@ pub fn PubSubHub.cleanup_connection(mut h: PubSubHub, conn_id: u64) -> u64 {
     let removed: u64 = 0u64
 
     if h.conn_subject.remove(conn_id) is .Some(subj) {
-        let _ = h.subjects.remove(subj)
+        match h.subjects.remove(subj) {
+            .Some(owner) => {
+                if owner != conn_id {
+                    h.subjects.insert(subj.clone(), owner)
+                }
+            }
+            .None => {}
+        }
     }
 
     if h.conn_rooms.remove(conn_id) is .Some(rooms_list) {
